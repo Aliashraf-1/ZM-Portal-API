@@ -9,7 +9,7 @@ class TrainingSubsection extends Model
 {
     use HasFactory;
 
-    protected $fillable = ['course_id', 'slug', 'title', 'content', 'estimated_minutes', 'sort_order', 'is_active'];
+    protected $fillable = ['course_id', 'slug', 'title', 'content', 'section_type', 'callout_tone', 'estimated_minutes', 'sort_order', 'is_active'];
 
     protected function casts(): array
     {

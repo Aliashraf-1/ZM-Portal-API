@@ -1,9 +1,11 @@
 <?php
 
 use App\Http\Middleware\EnsureAdmin;
+use App\Http\Middleware\ForceJsonApiResponse;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Http\Request;
 
 return Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
@@ -16,8 +18,13 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->alias([
             'admin' => EnsureAdmin::class,
         ]);
+        $middleware->prepend(ForceJsonApiResponse::class);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
-        // API exceptions are rendered as JSON when the client sends Accept: application/json.
+        // Browser fetches and third-party clients do not always send Accept: application/json.
+        // Keep every /api response machine-readable, including validation and auth errors.
+        $exceptions->shouldRenderJsonWhen(function (Request $request, Throwable $exception): bool {
+            return $request->is('api/*') || $request->expectsJson();
+        });
     })
     ->create();

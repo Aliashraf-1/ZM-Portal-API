@@ -2,6 +2,8 @@
 
 use App\Http\Controllers\Api\AdminController;
 use App\Http\Controllers\Api\AdminTrainingController;
+use App\Http\Controllers\Api\AdminTrainingModuleController;
+use App\Http\Controllers\Api\TrainingAssessmentController;
 use App\Http\Controllers\Api\ApplicationController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\ProgressController;
@@ -20,6 +22,8 @@ Route::prefix('auth')->group(function (): void {
 Route::middleware('auth:sanctum')->group(function (): void {
     Route::get('/training/courses', [TrainingController::class, 'index']);
     Route::get('/training/courses/{slug}', [TrainingController::class, 'show']);
+    Route::get('/training/courses/{slug}/test', [TrainingAssessmentController::class, 'show']);
+    Route::post('/training/courses/{slug}/test/submit', [TrainingAssessmentController::class, 'submit']);
     Route::get('/training/progress', [ProgressController::class, 'index']);
     Route::post('/training/progress/heartbeat', [ProgressController::class, 'heartbeat'])->middleware('throttle:120,1');
 
@@ -31,6 +35,40 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::get('/dashboard', [AdminController::class, 'dashboard']);
         Route::get('/users', [AdminController::class, 'users']);
         Route::get('/applications', [AdminController::class, 'applications']);
+        // New editable training modules. Existing /courses and applicant-quiz routes remain as
+        // compatibility endpoints for already deployed clients.
+        Route::get('/training-modules', [AdminTrainingModuleController::class, 'index']);
+        Route::post('/training-modules', [AdminTrainingModuleController::class, 'store']);
+        Route::post('/training-modules/reorder', [AdminTrainingModuleController::class, 'reorder']);
+        Route::get('/training-modules/{moduleId}', [AdminTrainingModuleController::class, 'show'])->whereNumber('moduleId');
+        Route::put('/training-modules/{moduleId}', [AdminTrainingModuleController::class, 'update'])->whereNumber('moduleId');
+        Route::delete('/training-modules/{moduleId}', [AdminTrainingModuleController::class, 'destroy'])->whereNumber('moduleId');
+
+        Route::get('/training-modules/{moduleId}/sections', [AdminTrainingModuleController::class, 'sections'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/sections', [AdminTrainingModuleController::class, 'storeSection'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/sections/reorder', [AdminTrainingModuleController::class, 'reorderSections'])->whereNumber('moduleId');
+        Route::put('/training-sections/{id}', [AdminTrainingModuleController::class, 'updateSection'])->whereNumber('id');
+        Route::delete('/training-sections/{id}', [AdminTrainingModuleController::class, 'destroySection'])->whereNumber('id');
+
+        Route::get('/training-modules/{moduleId}/resources', [AdminTrainingModuleController::class, 'resources'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/resources', [AdminTrainingModuleController::class, 'storeResource'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/resources/reorder', [AdminTrainingModuleController::class, 'reorderResources'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/resources/upload', [AdminTrainingModuleController::class, 'uploadResource'])->whereNumber('moduleId');
+        Route::put('/training-resources/{id}', [AdminTrainingModuleController::class, 'updateResource'])->whereNumber('id');
+        Route::delete('/training-resources/{id}', [AdminTrainingModuleController::class, 'destroyResource'])->whereNumber('id');
+
+        Route::post('/uploads/chunk', [AdminTrainingModuleController::class, 'uploadChunk']);
+        Route::post('/uploads/complete', [AdminTrainingModuleController::class, 'completeUpload']);
+
+        Route::get('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'getTest'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'createTest'])->whereNumber('moduleId');
+        Route::put('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'updateTest'])->whereNumber('moduleId');
+        Route::delete('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'deleteTest'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/test/questions', [AdminTrainingModuleController::class, 'addQuestion'])->whereNumber('moduleId');
+        Route::post('/training-tests/{testId}/questions/reorder', [AdminTrainingModuleController::class, 'reorderQuestions'])->whereNumber('testId');
+        Route::put('/training-questions/{id}', [AdminTrainingModuleController::class, 'updateQuestion'])->whereNumber('id');
+        Route::delete('/training-questions/{id}', [AdminTrainingModuleController::class, 'deleteQuestion'])->whereNumber('id');
+
         Route::get('/courses', [AdminTrainingController::class, 'index']);
         Route::get('/courses/{slug}', [AdminTrainingController::class, 'show']);
         Route::put('/courses/{slug}', [AdminTrainingController::class, 'update']);

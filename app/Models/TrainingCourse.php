@@ -38,4 +38,9 @@ class TrainingCourse extends Model
     {
         return $this->hasOne(Quiz::class, 'course_id');
     }
+
+    public function trainingTest()
+    {
+        return $this->hasOne(TrainingTest::class, 'course_id');
+    }
 }

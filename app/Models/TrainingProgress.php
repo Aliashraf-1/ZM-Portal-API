@@ -17,6 +17,8 @@ class TrainingProgress extends Model
             'seconds_spent' => 'integer',
             'last_activity_at' => 'datetime',
             'completed_at' => 'datetime',
+            'test_passed' => 'boolean',
+            'test_score' => 'integer',
         ];
     }
 

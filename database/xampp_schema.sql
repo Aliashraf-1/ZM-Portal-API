@@ -1,7 +1,7 @@
 -- Zameen Dost portal — fresh-install schema for XAMPP MySQL/MariaDB.
 -- Run this file in phpMyAdmin (or the MySQL console) on a NEW / EMPTY database.
 -- It creates the complete schema and marks the matching Laravel migrations as applied.
--- Then run `php artisan db:seed` from backend/ to create the default admin and five courses.
+-- Then configure ADMIN_PASSWORD in .env and run `php artisan db:seed` from the API root.
 -- Do not import this over a populated database. For an existing install, back up first
 -- and use Laravel migrations only.
 
@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS `training_subsections` (
   `slug` varchar(255) NOT NULL,
   `title` varchar(255) NOT NULL,
   `content` longtext DEFAULT NULL,
+  `section_type` varchar(24) NOT NULL DEFAULT 'paragraph',
+  `callout_tone` varchar(16) NOT NULL DEFAULT 'blue',
   `estimated_minutes` int unsigned NOT NULL DEFAULT 10,
   `sort_order` int unsigned NOT NULL DEFAULT 0,
   `is_active` tinyint(1) NOT NULL DEFAULT 1,
@@ -105,10 +107,12 @@ CREATE TABLE IF NOT EXISTS `training_resources` (
   `course_id` bigint unsigned NOT NULL,
   `subsection_id` bigint unsigned DEFAULT NULL,
   `type` varchar(20) NOT NULL COMMENT 'video, pdf, or image',
+  `source` varchar(16) NOT NULL DEFAULT 'url',
   `title` varchar(255) NOT NULL,
   `url` text DEFAULT NULL,
   `file_path` varchar(255) DEFAULT NULL,
   `mime_type` varchar(120) DEFAULT NULL,
+  `duration_minutes` smallint unsigned DEFAULT NULL,
   `sort_order` int unsigned NOT NULL DEFAULT 0,
   `metadata` json DEFAULT NULL,
   `created_at` timestamp NULL DEFAULT NULL,
@@ -130,6 +134,8 @@ CREATE TABLE IF NOT EXISTS `training_progress` (
   `seconds_spent` bigint unsigned NOT NULL DEFAULT 0,
   `last_activity_at` timestamp NULL DEFAULT NULL,
   `completed_at` timestamp NULL DEFAULT NULL,
+  `test_passed` tinyint(1) NOT NULL DEFAULT 0,
+  `test_score` tinyint unsigned DEFAULT NULL,
   `created_at` timestamp NULL DEFAULT NULL,
   `updated_at` timestamp NULL DEFAULT NULL,
   PRIMARY KEY (`id`),
@@ -203,6 +209,37 @@ CREATE TABLE IF NOT EXISTS `applications` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- Laravel migration repository. These names exactly match the migration files in this project.
+CREATE TABLE IF NOT EXISTS `training_tests` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `course_id` bigint unsigned NOT NULL,
+  `title` varchar(255) NOT NULL,
+  `description` text DEFAULT NULL,
+  `pass_percentage` tinyint unsigned NOT NULL DEFAULT 70,
+  `created_at` timestamp NULL DEFAULT NULL,
+  `updated_at` timestamp NULL DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `training_tests_course_id_unique` (`course_id`),
+  CONSTRAINT `training_tests_course_id_foreign`
+    FOREIGN KEY (`course_id`) REFERENCES `training_courses` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `training_questions` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `training_test_id` bigint unsigned NOT NULL,
+  `question` text NOT NULL,
+  `question_type` varchar(32) NOT NULL DEFAULT 'multiple_choice',
+  `options` json DEFAULT NULL,
+  `correct_answer` longtext NOT NULL,
+  `points` smallint unsigned NOT NULL DEFAULT 1,
+  `sort_order` int unsigned NOT NULL DEFAULT 0,
+  `created_at` timestamp NULL DEFAULT NULL,
+  `updated_at` timestamp NULL DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `training_questions_training_test_id_sort_order_index` (`training_test_id`, `sort_order`),
+  CONSTRAINT `training_questions_training_test_id_foreign`
+    FOREIGN KEY (`training_test_id`) REFERENCES `training_tests` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS `migrations` (
   `id` int unsigned NOT NULL AUTO_INCREMENT,
   `migration` varchar(255) NOT NULL,
@@ -234,3 +271,6 @@ WHERE NOT EXISTS (SELECT 1 FROM `migrations` WHERE `migration` = '2026_01_01_000
 INSERT INTO `migrations` (`migration`, `batch`)
 SELECT '2026_01_01_000007_create_applications_table', 1
 WHERE NOT EXISTS (SELECT 1 FROM `migrations` WHERE `migration` = '2026_01_01_000007_create_applications_table');
+INSERT INTO `migrations` (`migration`, `batch`)
+SELECT '2026_12_22_000008_extend_legacy_training_schema', 1
+WHERE NOT EXISTS (SELECT 1 FROM `migrations` WHERE `migration` = '2026_12_22_000008_extend_legacy_training_schema');
