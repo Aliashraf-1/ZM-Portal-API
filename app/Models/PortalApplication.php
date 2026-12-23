@@ -13,13 +13,14 @@ class PortalApplication extends Model
 
     protected $fillable = [
         'user_id', 'course_id', 'name', 'email', 'phone', 'message', 'test_option', 'test_status',
-        'test_score', 'test_total', 'test_answers', 'total_training_seconds', 'submitted_at', 'test_completed_at',
+        'test_score', 'test_total', 'test_answers', 'quiz_snapshot', 'total_training_seconds', 'submitted_at', 'test_completed_at',
     ];
 
     protected function casts(): array
     {
         return [
             'test_answers' => 'array',
+            'quiz_snapshot' => 'array',
             'test_score' => 'integer',
             'test_total' => 'integer',
             'total_training_seconds' => 'integer',

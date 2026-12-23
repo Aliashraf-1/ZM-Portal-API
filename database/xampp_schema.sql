@@ -1,7 +1,8 @@
 -- Zameen Dost portal — fresh-install schema for XAMPP MySQL/MariaDB.
 -- Run this file in phpMyAdmin (or the MySQL console) on a NEW / EMPTY database.
--- It creates the complete schema and marks the matching Laravel migrations as applied.
--- Then configure ADMIN_PASSWORD in .env and run `php artisan db:seed` from the API root.
+-- It creates the base schema through migration 000008 and marks those migrations as applied.
+-- After configuring .env, run `php artisan migrate --force` to apply later additive migrations,
+-- then `php artisan db:seed` from the API root.
 -- Do not import this over a populated database. For an existing install, back up first
 -- and use Laravel migrations only.
 

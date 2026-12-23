@@ -4,11 +4,13 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Quiz;
+use App\Models\QuizQuestion;
 use App\Models\TrainingCourse;
 use App\Models\TrainingProgress;
 use App\Models\TrainingResource;
 use App\Models\TrainingSubsection;
 use App\Services\QuizGenerator;
+use App\Services\TrainingMediaStorage;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -72,7 +74,7 @@ class AdminTrainingController extends Controller
         return response()->json(['course' => $this->serializeCourse($this->findCourse($slug))]);
     }
 
-    public function uploadResource(Request $request, string $slug): JsonResponse
+    public function uploadResource(Request $request, string $slug, TrainingMediaStorage $media): JsonResponse
     {
         $course = $this->findCourse($slug);
         $data = $request->validate([
@@ -81,6 +83,8 @@ class AdminTrainingController extends Controller
             'url' => ['required_if:type,video', 'nullable', 'url', 'max:2048'],
             'file' => ['required_if:type,pdf,image', 'nullable', 'file', 'max:10240'],
             'subsection_slug' => ['nullable', 'string', 'exists:training_subsections,slug'],
+            'duration_minutes' => ['nullable', 'integer', 'min:1', 'max:600'],
+            'transcript_text' => ['nullable', 'string', 'max:100000'],
         ]);
 
         $section = null;
@@ -96,17 +100,21 @@ class AdminTrainingController extends Controller
             return response()->json(['message' => 'Choose a valid image file.'], 422);
         }
 
-        $path = $file ? $file->store('training/'.$course->slug, 'public') : null;
+        $fileData = $file ? $media->storeUploaded($file, $course->id, $data['type']) : null;
         $scope = TrainingResource::where('course_id', $course->id);
         $section ? $scope->where('subsection_id', $section->id) : $scope->whereNull('subsection_id');
         $resource = TrainingResource::create([
             'course_id' => $course->id,
             'subsection_id' => $section?->id,
             'type' => $data['type'],
+            'source' => $fileData ? 'upload' : 'url',
             'title' => $data['title'],
             'url' => $data['type'] === 'video' ? $data['url'] : null,
-            'file_path' => $path,
-            'mime_type' => $file?->getMimeType(),
+            'file_path' => $fileData['path'] ?? null,
+            'storage_disk' => $fileData['storage_disk'] ?? 'public',
+            'mime_type' => $fileData['mime_type'] ?? null,
+            'duration_minutes' => $data['duration_minutes'] ?? (in_array($data['type'], ['pdf', 'video'], true) ? 1 : null),
+            'transcript_text' => $data['transcript_text'] ?? null,
             'sort_order' => (int) $scope->max('sort_order') + 1,
         ]);
 
@@ -139,7 +147,7 @@ class AdminTrainingController extends Controller
 
     public function destroyResource(TrainingResource $resource): JsonResponse
     {
-        if ($resource->file_path) Storage::disk('public')->delete($resource->file_path);
+        if ($resource->file_path) Storage::disk($resource->storage_disk ?: 'public')->delete($resource->file_path);
         $resource->delete();
         return response()->json(['message' => 'Training resource deleted.']);
     }
@@ -151,11 +159,16 @@ class AdminTrainingController extends Controller
         return response()->json(['quiz' => $this->serializeQuiz($quiz, true)]);
     }
 
-    public function generateQuiz(string $slug, QuizGenerator $generator): JsonResponse
+    public function generateQuiz(Request $request, string $slug, QuizGenerator $generator): JsonResponse
     {
+        $data = $request->validate([
+            'resource_ids' => ['required', 'array', 'min:1', 'max:20'],
+            'resource_ids.*' => ['required', 'integer', 'distinct'],
+            'question_count' => ['sometimes', 'integer', 'min:1', 'max:20'],
+        ]);
         $course = $this->findCourse($slug);
-        $quiz = $generator->regenerate($course);
-        return response()->json(['quiz' => $this->serializeQuiz($quiz, true)]);
+        $quiz = $generator->regenerate($course, array_map('intval', $data['resource_ids']), (int) ($data['question_count'] ?? 5));
+        return response()->json(['quiz' => $this->serializeQuiz($quiz, true), 'message' => 'New source-based questions were appended without replacing existing questions.']);
     }
 
     public function saveQuiz(Request $request, string $slug, QuizGenerator $generator): JsonResponse
@@ -165,6 +178,7 @@ class AdminTrainingController extends Controller
             'title' => ['required', 'string', 'max:255'],
             'passingPercentage' => ['required', 'integer', 'min:1', 'max:100'],
             'questions' => ['required', 'array', 'min:1', 'max:100'],
+            'questions.*.id' => ['sometimes', 'nullable', 'integer', 'min:1'],
             'questions.*.questionText' => ['required', 'string', 'max:2000'],
             'questions.*.options' => ['required', 'array', 'min:2', 'max:6'],
             'questions.*.options.*' => ['required', 'string', 'max:300'],
@@ -179,24 +193,60 @@ class AdminTrainingController extends Controller
         }
 
         $quiz = $generator->ensureQuiz($course);
+        foreach ($data['questions'] as $question) {
+            if (!empty($question['id']) && !$quiz->questions()->whereKey($question['id'])->exists()) {
+                return response()->json(['message' => 'A question ID does not belong to this application quiz.'], 422);
+            }
+        }
         DB::transaction(function () use ($quiz, $data): void {
             $quiz->update([
                 'title' => $data['title'],
                 'passing_percentage' => $data['passingPercentage'],
-                'is_active' => true,
-                'generated_at' => null,
             ]);
-            $quiz->questions()->delete();
             foreach ($data['questions'] as $index => $question) {
-                $quiz->questions()->create([
+                $attributes = [
                     'question_text' => $question['questionText'],
                     'options' => array_values($question['options']),
                     'correct_option_index' => $question['correctOptionIndex'],
                     'explanation' => $question['explanation'] ?? null,
                     'sort_order' => $index + 1,
-                ]);
+                ];
+                if (!empty($question['id'])) {
+                    $quiz->questions()->whereKey($question['id'])->update($attributes);
+                } else {
+                    $quiz->questions()->create($attributes);
+                }
             }
         });
+
+        return response()->json(['quiz' => $this->serializeQuiz($quiz->fresh('questions'), true)]);
+    }
+
+    public function destroyQuizQuestion(string $slug, int $questionId): JsonResponse
+    {
+        $quiz = Quiz::query()->whereHas('course', fn ($query) => $query->where('slug', $slug))->firstOrFail();
+        $question = QuizQuestion::query()->where('quiz_id', $quiz->id)->whereKey($questionId)->firstOrFail();
+        $question->delete();
+
+        return response()->json([
+            'quiz' => $this->serializeQuiz($quiz->fresh('questions'), true),
+            'message' => 'The question was removed from the draft. Published and in-progress application snapshots are unchanged until a new version is published.',
+        ]);
+    }
+
+    public function publishQuiz(string $slug, QuizGenerator $generator): JsonResponse
+    {
+        $quiz = $generator->ensureQuiz($this->findCourse($slug));
+        if ($quiz->questions->isEmpty()) return response()->json(['message' => 'Add at least one question before publishing this application test.'], 422);
+        $quiz->forceFill(['is_active' => true, 'published_snapshot' => $quiz->draftSnapshot()])->save();
+
+        return response()->json(['quiz' => $this->serializeQuiz($quiz->fresh('questions'), true)]);
+    }
+
+    public function unpublishQuiz(string $slug, QuizGenerator $generator): JsonResponse
+    {
+        $quiz = $generator->ensureQuiz($this->findCourse($slug));
+        $quiz->forceFill(['is_active' => false])->save();
 
         return response()->json(['quiz' => $this->serializeQuiz($quiz->fresh('questions'), true)]);
     }
@@ -238,8 +288,13 @@ class AdminTrainingController extends Controller
         return [
             'id' => $resource->id,
             'type' => $resource->type,
+            'source' => $resource->source ?: ($resource->file_path ? 'upload' : 'url'),
             'title' => $resource->title,
-            'url' => $resource->file_path ? '/storage/'.$resource->file_path : $resource->url,
+            'url' => $resource->file_path
+                ? (($resource->storage_disk ?: 'public') === 'public' ? '/storage/'.$resource->file_path : null)
+                : $resource->url,
+            'durationMinutes' => $resource->duration_minutes,
+            'hasTranscript' => trim((string) $resource->transcript_text) !== '',
             'sortOrder' => (int) $resource->sort_order,
             'mimeType' => $resource->mime_type,
         ];
@@ -251,6 +306,8 @@ class AdminTrainingController extends Controller
             'id' => $quiz->id,
             'title' => $quiz->title,
             'passingPercentage' => (int) $quiz->passing_percentage,
+            'isActive' => (bool) $quiz->is_active,
+            'hasUnpublishedChanges' => $quiz->hasUnpublishedChanges(),
             'questions' => $quiz->questions->map(function ($question) use ($includeAnswers): array {
                 $item = [
                     'id' => $question->id,
