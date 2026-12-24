@@ -7,7 +7,7 @@ use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
 use Illuminate\Http\Request;
 
-return Application::configure(basePath: dirname(__DIR__))
+$app = Application::configure(basePath: dirname(__DIR__))
     ->withRouting(
         web: __DIR__.'/../routes/web.php',
         api: __DIR__.'/../routes/api.php',
@@ -28,3 +28,9 @@ return Application::configure(basePath: dirname(__DIR__))
         });
     })
     ->create();
+
+// The production environment file lives outside the web root (in the site directory
+// above public_html) so APP_KEY and database credentials are never served to visitors.
+$app->useEnvironmentPath(dirname(__DIR__, 2));
+
+return $app;
