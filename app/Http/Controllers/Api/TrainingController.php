@@ -33,16 +33,17 @@ class TrainingController extends Controller
             ->get();
 
         $progress = $this->progressRows($user, $courses);
-        $unlocked = true;
+        // The first module is always open. Each later module opens once the previous one's
+        // admin-set time is complete. Admins are never restricted.
+        $previousTimeComplete = true;
         $serialized = [];
         foreach ($courses as $course) {
             $rows = $progress->get($course->id, collect());
             $seconds = (int) $rows->sum('seconds_spent');
             $testPassed = (bool) ($rows->firstWhere('scope_key', 'course')?->test_passed ?? false);
-            $completed = $this->isCourseCompleted($course, $seconds, $testPassed);
-            // Admins always see every module as unlocked and completed-path is irrelevant.
-            $unlocked = $isAdmin ? true : $completed;
+            $unlocked = $isAdmin ? true : $previousTimeComplete;
             $serialized[] = $this->serializeCourse($course, $user, false, $unlocked, $seconds, $testPassed, $isAdmin);
+            $previousTimeComplete = $this->isModuleTimeComplete($course, $seconds);
         }
 
         return response()->json(['courses' => $serialized]);
@@ -144,14 +145,34 @@ class TrainingController extends Controller
             ->first();
 
         if (!$previous) return true;
-        $seconds = $this->courseSeconds($user, $previous);
-        $testPassed = (bool) TrainingProgress::query()
-            ->where('user_id', $user->id)
-            ->where('course_id', $previous->id)
-            ->where('scope_key', 'course')
-            ->value('test_passed');
 
-        return $this->isCourseCompleted($previous, $seconds, $testPassed);
+        // Only the admin-set time gates the next module. The module test is a separate
+        // completion step and does not block the next module from opening.
+        return $this->isModuleTimeComplete($previous, $this->courseSeconds($user, $previous));
+    }
+
+    /**
+     * Whether a learner has spent the admin-set required time on a module.
+     */
+    public function isModuleTimeComplete(TrainingCourse $course, int $seconds): bool
+    {
+        return $seconds >= (int) $course->estimated_minutes * 60;
+    }
+
+    /**
+     * One flat, ordered sequence of every resource in a module: module-level resources first,
+     * then each active section's resources in section order. Gating runs across this whole list,
+     * so the next item only opens once the previous item (anywhere in the module) is complete.
+     */
+    public function moduleSequence(TrainingCourse $course): Collection
+    {
+        $course->loadMissing(['resources', 'subsections.resources']);
+        $sequence = collect($course->resources->sortBy('sort_order')->values()->all());
+        foreach ($course->subsections->where('is_active', true)->sortBy('sort_order') as $section) {
+            $sequence = $sequence->merge($section->resources->sortBy('sort_order')->values()->all());
+        }
+
+        return $sequence->values();
     }
 
     public function courseSeconds(User $user, TrainingCourse $course): int
@@ -190,13 +211,13 @@ class TrainingController extends Controller
      * The first resource in a group is always unlocked; every later resource is locked until
      * the immediately preceding resource in the group is completed. Admins always unlocked.
      */
-    public function isResourceUnlocked(User $user, TrainingResource $resource, Collection $group): bool
+    public function isResourceUnlocked(User $user, TrainingResource $resource, Collection $sequence): bool
     {
         if ($this->isAdmin($user)) return true;
-        $ordered = $group->sortBy('sort_order')->values();
-        $index = $ordered->search($resource);
-        if ($index <= 0) return true;
-        $previous = $ordered[$index - 1];
+        // $sequence must be the module-wide ordered list from moduleSequence().
+        $index = $sequence->search(fn (TrainingResource $item): bool => $item->id === $resource->id);
+        if ($index === false || $index <= 0) return true;
+        $previous = $sequence[$index - 1];
         return $this->resourceCompleted($user, $previous);
     }
 
@@ -233,8 +254,10 @@ class TrainingController extends Controller
 
         // Module-level resources (top-level, not inside a section).
         $moduleResources = $course->resources;
+        // One sequence across the whole module, so gating carries from module items into sections.
+        $sequence = $unlocked ? $this->moduleSequence($course) : collect();
         $resources = $unlocked
-            ? $moduleResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $isAdmin, $moduleResources))->values()
+            ? $moduleResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $isAdmin, $sequence))->values()
             : collect();
 
         $sections = collect();
@@ -244,7 +267,7 @@ class TrainingController extends Controller
             $sections = $course->subsections
                 ->where('is_active', true)
                 ->values()
-                ->map(function (TrainingSubsection $section) use ($sectionProgress, $user, $isAdmin): array {
+                ->map(function (TrainingSubsection $section) use ($sectionProgress, $user, $isAdmin, $sequence): array {
                     $secondsInSection = (int) $sectionProgress
                         ->where('subsection_id', $section->id)
                         ->sum('seconds_spent');
@@ -259,7 +282,7 @@ class TrainingController extends Controller
                         'estimatedMinutes' => (int) $section->estimated_minutes,
                         'progressSeconds' => $secondsInSection,
                         'isCompleted' => $secondsInSection >= (int) $section->estimated_minutes * 60,
-                        'resources' => $sectionResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $isAdmin, $sectionResources))->values(),
+                        'resources' => $sectionResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $isAdmin, $sequence))->values(),
                     ];
                 });
         }
@@ -302,7 +325,7 @@ class TrainingController extends Controller
         return $data;
     }
 
-    private function serializeResource(TrainingResource $resource, User $user, bool $isAdmin, Collection $group): array
+    private function serializeResource(TrainingResource $resource, User $user, bool $isAdmin, Collection $sequence): array
     {
         $url = $resource->file_path ? '/storage/'.$resource->file_path : $resource->url;
         $requiredMinutes = (int) ($resource->required_minutes ?? 0);
@@ -330,7 +353,7 @@ class TrainingController extends Controller
             'requiredMinutes' => $requiredMinutes,
             'progressSeconds' => $seconds,
             'isCompleted' => $completed,
-            'isUnlocked' => $this->isResourceUnlocked($user, $resource, $group),
+            'isUnlocked' => $this->isResourceUnlocked($user, $resource, $sequence),
             'sortOrder' => (int) $resource->sort_order,
             'mimeType' => $resource->mime_type,
             'metadata' => $resource->metadata,

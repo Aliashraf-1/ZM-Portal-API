@@ -53,10 +53,9 @@ class ProgressController extends Controller
             if (!$resource) return response()->json(['message' => 'Training resource not found.'], 404);
             // Enforce the per-resource sequence for learners (admins bypass).
             if (!$isAdmin) {
-                $group = $resource->subsection_id
-                    ? $course->allResources()->where('subsection_id', $resource->subsection_id)->get()
-                    : $course->resources->all();
-                if (!$this->trainingController->isResourceUnlocked($user, $resource, collect($group))) {
+                // Same module-wide sequence the course view uses, so gating is consistent.
+                $sequence = $this->trainingController->moduleSequence($course);
+                if (!$this->trainingController->isResourceUnlocked($user, $resource, $sequence)) {
                     return response()->json(['message' => 'Complete the previous resource to unlock this one.'], 403);
                 }
             }
