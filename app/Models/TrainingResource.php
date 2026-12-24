@@ -10,11 +10,16 @@ class TrainingResource extends Model
 {
     use HasFactory;
 
-    protected $fillable = ['course_id', 'subsection_id', 'type', 'source', 'title', 'url', 'file_path', 'mime_type', 'duration_minutes', 'sort_order', 'metadata'];
+    protected $fillable = ['course_id', 'subsection_id', 'type', 'source', 'title', 'url', 'file_path', 'mime_type', 'duration_minutes', 'required_minutes', 'sort_order', 'metadata'];
 
     protected function casts(): array
     {
-        return ['metadata' => 'array', 'sort_order' => 'integer', 'duration_minutes' => 'integer'];
+        return [
+            'metadata' => 'array',
+            'sort_order' => 'integer',
+            'duration_minutes' => 'integer',
+            'required_minutes' => 'integer',
+        ];
     }
 
     protected $appends = ['public_url'];

@@ -24,6 +24,8 @@ Route::middleware('auth:sanctum')->group(function (): void {
     Route::get('/training/courses/{slug}', [TrainingController::class, 'show']);
     Route::get('/training/courses/{slug}/test', [TrainingAssessmentController::class, 'show']);
     Route::post('/training/courses/{slug}/test/submit', [TrainingAssessmentController::class, 'submit']);
+    Route::get('/training/tests/{testId}', [TrainingAssessmentController::class, 'showById'])->whereNumber('testId');
+    Route::post('/training/tests/{testId}/submit', [TrainingAssessmentController::class, 'submitById'])->whereNumber('testId');
     Route::get('/training/progress', [ProgressController::class, 'index']);
     Route::post('/training/progress/heartbeat', [ProgressController::class, 'heartbeat'])->middleware('throttle:120,1');
 
@@ -34,6 +36,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
     Route::prefix('admin')->middleware('admin')->group(function (): void {
         Route::get('/dashboard', [AdminController::class, 'dashboard']);
         Route::get('/users', [AdminController::class, 'users']);
+        Route::get('/users/{userId}', [AdminController::class, 'userDetail'])->whereNumber('userId');
         Route::get('/applications', [AdminController::class, 'applications']);
         // New editable training modules. Existing /courses and applicant-quiz routes remain as
         // compatibility endpoints for already deployed clients.
@@ -64,6 +67,8 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::post('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'createTest'])->whereNumber('moduleId');
         Route::put('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'updateTest'])->whereNumber('moduleId');
         Route::delete('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'deleteTest'])->whereNumber('moduleId');
+        Route::put('/training-tests/{testId}', [AdminTrainingModuleController::class, 'updateTestById'])->whereNumber('testId');
+        Route::delete('/training-tests/{testId}', [AdminTrainingModuleController::class, 'deleteTestById'])->whereNumber('testId');
         Route::post('/training-modules/{moduleId}/test/questions', [AdminTrainingModuleController::class, 'addQuestion'])->whereNumber('moduleId');
         Route::post('/training-tests/{testId}/questions/reorder', [AdminTrainingModuleController::class, 'reorderQuestions'])->whereNumber('testId');
         Route::put('/training-questions/{id}', [AdminTrainingModuleController::class, 'updateQuestion'])->whereNumber('id');

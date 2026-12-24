@@ -9,7 +9,7 @@ class TrainingProgress extends Model
 {
     use HasFactory;
 
-    protected $fillable = ['user_id', 'course_id', 'subsection_id', 'scope_key', 'seconds_spent', 'last_activity_at', 'completed_at'];
+    protected $fillable = ['user_id', 'course_id', 'subsection_id', 'resource_id', 'scope_key', 'seconds_spent', 'last_activity_at', 'completed_at', 'test_passed', 'test_score'];
 
     protected function casts(): array
     {
@@ -35,5 +35,10 @@ class TrainingProgress extends Model
     public function subsection()
     {
         return $this->belongsTo(TrainingSubsection::class, 'subsection_id');
+    }
+
+    public function resource()
+    {
+        return $this->belongsTo(TrainingResource::class, 'resource_id');
     }
 }

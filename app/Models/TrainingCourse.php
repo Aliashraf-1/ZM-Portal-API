@@ -39,8 +39,30 @@ class TrainingCourse extends Model
         return $this->hasOne(Quiz::class, 'course_id');
     }
 
+    /**
+     * All tests attached to this module, regardless of placement.
+     */
+    public function trainingTests()
+    {
+        return $this->hasMany(TrainingTest::class, 'course_id')->orderBy('placement_type')->orderBy('sort_order');
+    }
+
+    /**
+     * The module-level test (placement_type = module). This is the assessment that gates
+     * module completion / next-module unlock, preserving the original single-test behaviour.
+     */
     public function trainingTest()
     {
-        return $this->hasOne(TrainingTest::class, 'course_id');
+        return $this->hasOne(TrainingTest::class, 'course_id')
+            ->where('placement_type', 'module')
+            ->orderBy('sort_order');
+    }
+
+    /**
+     * A capstone test shown after every module in the sequence is complete (placement_type = final).
+     */
+    public function finalTest()
+    {
+        return $this->hasOne(TrainingTest::class, 'course_id')->where('placement_type', 'final');
     }
 }

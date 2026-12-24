@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\PortalApplication;
+use App\Models\TrainingActivityEvent;
 use App\Models\TrainingCourse;
 use App\Models\TrainingProgress;
 use App\Models\User;
@@ -22,9 +23,17 @@ class AdminController extends Controller
         ]);
     }
 
+    /**
+     * List every user with a high-level summary. The detailed per-module breakdown is
+     * available through the single-user endpoint below.
+     */
     public function users(): JsonResponse
     {
-        $users = User::query()->withSum('trainingProgress as total_training_seconds', 'seconds_spent')->orderByDesc('created_at')->get();
+        $users = User::query()
+            ->withSum('trainingProgress as total_training_seconds', 'seconds_spent')
+            ->orderByDesc('created_at')
+            ->get();
+
         return response()->json([
             'users' => $users->map(fn (User $user): array => [
                 'id' => $user->id,
@@ -33,7 +42,137 @@ class AdminController extends Controller
                 'role' => $user->role,
                 'createdAt' => $user->created_at,
                 'totalTrainingSeconds' => (int) ($user->total_training_seconds ?? 0),
+                'modulesCompleted' => $this->completedModuleCount($user),
+                'modulesTotal' => TrainingCourse::where('is_active', true)->count(),
             ]),
+        ]);
+    }
+
+    private function completedModuleCount(User $user): int
+    {
+        $courseIds = $user->trainingProgress()->pluck('course_id')->unique()->all();
+        if (!$courseIds) return 0;
+        $courses = TrainingCourse::whereIn('id', $courseIds)->get();
+        $completed = 0;
+        foreach ($courses as $course) {
+            $seconds = (int) $user->trainingProgress()->where('course_id', $course->id)->sum('seconds_spent');
+            $testPassed = (bool) $user->trainingProgress()
+                ->where('course_id', $course->id)
+                ->where('scope_key', 'course')
+                ->value('test_passed');
+            if ($seconds >= (int) $course->estimated_minutes * 60
+                && ($course->trainingTest === null || $testPassed)) {
+                $completed++;
+            }
+        }
+        return $completed;
+    }
+
+    /**
+     * Detailed overview of a single user (#2): total time, modules completed, per-module time,
+     * and visit frequency with timestamps for each module and each document.
+     */
+    public function userDetail(Request $request, int $userId): JsonResponse
+    {
+        $user = User::findOrFail($userId);
+
+        $totalSeconds = (int) $user->trainingProgress()->sum('seconds_spent');
+
+        // Per-module aggregates: time spent, completion state, test score, visit count + timestamps.
+        $courseIds = $user->trainingProgress()->pluck('course_id')->unique()->all();
+        $courses = TrainingCourse::whereIn('id', $courseIds)
+            ->orderBy('sort_order')
+            ->orderBy('id')
+            ->get();
+
+        $modules = [];
+        $completedCount = 0;
+        foreach ($courses as $course) {
+            $rows = $user->trainingProgress()->where('course_id', $course->id)->get();
+            $courseSeconds = (int) $rows->sum('seconds_spent');
+            $courseRow = $rows->firstWhere('scope_key', 'course');
+            $testPassed = (bool) ($courseRow?->test_passed ?? false);
+            $timeComplete = $courseSeconds >= (int) $course->estimated_minutes * 60;
+            $completed = $timeComplete && ($course->trainingTest === null || $testPassed);
+            if ($completed) $completedCount++;
+
+            // Per-resource (document) time.
+            $documents = [];
+            $resourceIds = $rows->pluck('resource_id')->filter()->unique()->all();
+            if ($resourceIds) {
+                $resources = \App\Models\TrainingResource::whereIn('id', $resourceIds)
+                    ->orderBy('sort_order')->orderBy('id')->get();
+                foreach ($resources as $resource) {
+                    $resourceSeconds = (int) $rows->where('resource_id', $resource->id)->sum('seconds_spent');
+                    $resourceRow = $rows->where('resource_id', $resource->id)->first();
+                    $documents[] = [
+                        'id' => $resource->id,
+                        'title' => $resource->title,
+                        'type' => $resource->type,
+                        'sortOrder' => (int) $resource->sort_order,
+                        'requiredMinutes' => (int) ($resource->required_minutes ?? 0),
+                        'seconds' => $resourceSeconds,
+                        'completed' => $resourceSeconds >= (int) ($resource->required_minutes ?? 0) * 60,
+                        'completedAt' => $resourceRow?->completed_at,
+                    ];
+                }
+            }
+
+            $modules[] = [
+                'id' => $course->id,
+                'slug' => $course->slug,
+                'title' => $course->title,
+                'estimatedMinutes' => (int) $course->estimated_minutes,
+                'seconds' => $courseSeconds,
+                'timeCompleted' => $timeComplete,
+                'testRequired' => $course->trainingTest !== null,
+                'testPassed' => $testPassed,
+                'testScore' => $courseRow?->test_score,
+                'completed' => $completed,
+                'completedAt' => $courseRow?->completed_at,
+                'documents' => $documents,
+            ];
+        }
+
+        // Visit frequency per module with timestamps, drawn from the activity event log.
+        $visitsByCourse = TrainingActivityEvent::query()
+            ->where('user_id', $user->id)
+            ->whereNotNull('course_id')
+            ->select('course_id', 'created_at')
+            ->orderBy('created_at', 'desc')
+            ->get()
+            ->groupBy('course_id');
+
+        $visits = [];
+        foreach ($modules as $module) {
+            $events = $visitsByCourse->get($module['id'], collect());
+            $timestamps = $events->map(fn ($event) => $event->created_at)->values();
+            $visits[] = [
+                'moduleId' => $module['id'],
+                'moduleSlug' => $module['slug'],
+                'moduleTitle' => $module['title'],
+                'visitCount' => $timestamps->count(),
+                'firstVisitAt' => $timestamps->last(),
+                'lastVisitAt' => $timestamps->first(),
+                'timestamps' => $timestamps->map(fn ($timestamp) => $timestamp->toIso8601String())->values(),
+            ];
+        }
+
+        return response()->json([
+            'user' => [
+                'id' => $user->id,
+                'name' => $user->name,
+                'email' => $user->email,
+                'role' => $user->role,
+                'createdAt' => $user->created_at,
+            ],
+            'summary' => [
+                'totalTrainingSeconds' => $totalSeconds,
+                'modulesCompleted' => $completedCount,
+                'modulesTotal' => $modules->count(),
+            ],
+            'modules' => $modules,
+            'visits' => $visits,
         ]);
     }
 

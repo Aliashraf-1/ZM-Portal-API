@@ -4,8 +4,10 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\PortalApplication;
+use App\Models\TrainingActivityEvent;
 use App\Models\TrainingCourse;
 use App\Models\TrainingProgress;
+use App\Models\TrainingResource;
 use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -27,13 +29,15 @@ class ProgressController extends Controller
         $data = $request->validate([
             'course_slug' => ['required', 'string', 'exists:training_courses,slug'],
             'subsection_slug' => ['nullable', 'string'],
+            'resource_id' => ['nullable', 'integer', 'exists:training_resources,id'],
             'seconds' => ['required', 'integer', 'min:1', 'max:120'],
         ]);
 
         /** @var User $user */
         $user = $request->user();
+        $isAdmin = $user->role === 'admin';
         $course = TrainingCourse::where('slug', $data['course_slug'])->where('is_active', true)->firstOrFail();
-        if (!$this->trainingController->isUnlocked($user, $course)) {
+        if (!$isAdmin && !$this->trainingController->isUnlocked($user, $course)) {
             return response()->json(['message' => 'This training is locked.'], 403);
         }
 
@@ -43,10 +47,29 @@ class ProgressController extends Controller
             if (!$section) return response()->json(['message' => 'Training section not found.'], 404);
         }
 
-        $scopeKey = $section ? 'section:'.$section->slug : 'course';
+        $resource = null;
+        if (!empty($data['resource_id'])) {
+            $resource = TrainingResource::where('id', $data['resource_id'])->where('course_id', $course->id)->first();
+            if (!$resource) return response()->json(['message' => 'Training resource not found.'], 404);
+            // Enforce the per-resource sequence for learners (admins bypass).
+            if (!$isAdmin) {
+                $group = $resource->subsection_id
+                    ? $course->allResources()->where('subsection_id', $resource->subsection_id)->get()
+                    : $course->resources->all();
+                if (!$this->trainingController->isResourceUnlocked($user, $resource, collect($group))) {
+                    return response()->json(['message' => 'Complete the previous resource to unlock this one.'], 403);
+                }
+            }
+        }
+
+        // Scope keys: course, section:{slug}, resource:{id}
+        $scopeKey = $resource
+            ? 'resource:'.$resource->id
+            : ($section ? 'section:'.$section->slug : 'course');
         $creditedSeconds = 0;
-        DB::transaction(function () use ($user, $course, $section, $scopeKey, $data, &$creditedSeconds): void {
-            $now = now();
+        $now = now();
+
+        DB::transaction(function () use ($user, $course, $section, $resource, $scopeKey, $data, $isAdmin, $now, &$creditedSeconds): void {
             $lastActivity = TrainingProgress::query()
                 ->where('user_id', $user->id)
                 ->where('course_id', $course->id)
@@ -58,10 +81,19 @@ class ProgressController extends Controller
 
             $row = TrainingProgress::query()->firstOrCreate(
                 ['user_id' => $user->id, 'course_id' => $course->id, 'scope_key' => $scopeKey],
-                ['subsection_id' => $section?->id, 'seconds_spent' => 0],
+                ['subsection_id' => $section?->id, 'resource_id' => $resource?->id, 'seconds_spent' => 0],
             );
             if ($creditedSeconds > 0) $row->increment('seconds_spent', $creditedSeconds);
             $row->forceFill(['last_activity_at' => $now])->save();
+
+            // Mark the resource complete once its required time is met.
+            if ($resource) {
+                $resourceSeconds = (int) $row->seconds_spent;
+                $required = (int) ($resource->required_minutes ?? 0);
+                if ($required > 0 && $resourceSeconds >= $required * 60) {
+                    $row->forceFill(['completed_at' => $row->completed_at ?: $now])->save();
+                }
+            }
 
             if ($section) {
                 $sectionSeconds = TrainingProgress::query()
@@ -80,7 +112,7 @@ class ProgressController extends Controller
                 ->sum('seconds_spent');
             $courseRow = TrainingProgress::query()->firstOrCreate(
                 ['user_id' => $user->id, 'course_id' => $course->id, 'scope_key' => 'course'],
-                ['subsection_id' => null, 'seconds_spent' => 0],
+                ['subsection_id' => null, 'resource_id' => null, 'seconds_spent' => 0],
             );
             $hasTest = $course->trainingTest()->exists();
             $isCompleted = $courseSeconds >= (int) $course->estimated_minutes * 60
@@ -89,11 +121,25 @@ class ProgressController extends Controller
                 'completed_at' => $isCompleted ? ($courseRow->completed_at ?: $now) : null,
                 'last_activity_at' => $now,
             ])->save();
+
+            // Activity log for the admin analytics overview (#2).
+            TrainingActivityEvent::create([
+                'user_id' => $user->id,
+                'course_id' => $course->id,
+                'resource_id' => $resource?->id,
+                'subsection_id' => $section?->id,
+                'event_type' => 'heartbeat',
+                'seconds_credited' => $creditedSeconds,
+                'client_seconds' => (int) $data['seconds'],
+            ]);
         });
 
         $courseSeconds = $this->trainingController->courseSeconds($user, $course);
         $sectionSeconds = $section
             ? (int) TrainingProgress::query()->where('user_id', $user->id)->where('course_id', $course->id)->where('subsection_id', $section->id)->sum('seconds_spent')
+            : null;
+        $resourceSeconds = $resource
+            ? $this->trainingController->resourceSeconds($user, $resource)
             : null;
         $totalSeconds = (int) TrainingProgress::query()->where('user_id', $user->id)->sum('seconds_spent');
         $testPassed = (bool) TrainingProgress::query()
@@ -108,6 +154,8 @@ class ProgressController extends Controller
             'creditedSeconds' => $creditedSeconds,
             'sectionSlug' => $section?->slug,
             'sectionSeconds' => $sectionSeconds,
+            'resourceId' => $resource?->id,
+            'resourceSeconds' => $resourceSeconds,
             'totalTrainingSeconds' => $totalSeconds,
             'timeCompleted' => $courseSeconds >= (int) $course->estimated_minutes * 60,
             'testPassed' => $testPassed,
