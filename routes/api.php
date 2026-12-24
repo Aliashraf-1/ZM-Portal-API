@@ -4,6 +4,8 @@ use App\Http\Controllers\Api\AdminController;
 use App\Http\Controllers\Api\AdminTrainingController;
 use App\Http\Controllers\Api\AdminTrainingModuleController;
 use App\Http\Controllers\Api\TrainingAssessmentController;
+use App\Http\Controllers\Api\TrainingResourceAccessController;
+use App\Http\Controllers\Api\AdminTrainingAnalyticsController;
 use App\Http\Controllers\Api\ApplicationController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\ProgressController;
@@ -19,11 +21,19 @@ Route::prefix('auth')->group(function (): void {
     });
 });
 
+// Issued only after an authenticated request verifies the current resource sequence; the URL
+// is signed, short-lived, and points at the private or legacy storage disk recorded for the file.
+Route::get('/training/resources/{resourceId}/content', [TrainingResourceAccessController::class, 'content'])
+    ->whereNumber('resourceId')
+    ->middleware('signed:relative')
+    ->name('training.resources.content');
+
 Route::middleware('auth:sanctum')->group(function (): void {
     Route::get('/training/courses', [TrainingController::class, 'index']);
     Route::get('/training/courses/{slug}', [TrainingController::class, 'show']);
     Route::get('/training/courses/{slug}/test', [TrainingAssessmentController::class, 'show']);
-    Route::post('/training/courses/{slug}/test/submit', [TrainingAssessmentController::class, 'submit']);
+    Route::post('/training/courses/{slug}/test/start', [TrainingAssessmentController::class, 'start'])->middleware('throttle:10,1');
+    Route::post('/training/courses/{slug}/test/submit', [TrainingAssessmentController::class, 'submit'])->middleware('throttle:10,1');
     Route::get('/training/progress', [ProgressController::class, 'index']);
     Route::post('/training/progress/heartbeat', [ProgressController::class, 'heartbeat'])->middleware('throttle:120,1');
 
@@ -35,6 +45,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::get('/dashboard', [AdminController::class, 'dashboard']);
         Route::get('/users', [AdminController::class, 'users']);
         Route::get('/applications', [AdminController::class, 'applications']);
+        Route::get('/training-analytics', [AdminTrainingAnalyticsController::class, 'index']);
         // New editable training modules. Existing /courses and applicant-quiz routes remain as
         // compatibility endpoints for already deployed clients.
         Route::get('/training-modules', [AdminTrainingModuleController::class, 'index']);
@@ -64,6 +75,10 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::post('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'createTest'])->whereNumber('moduleId');
         Route::put('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'updateTest'])->whereNumber('moduleId');
         Route::delete('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'deleteTest'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/test/publish', [AdminTrainingModuleController::class, 'publishTest'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/test/unpublish', [AdminTrainingModuleController::class, 'unpublishTest'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/test/generate', [AdminTrainingModuleController::class, 'generateTestQuestions'])->whereNumber('moduleId')->middleware('throttle:5,1');
+        Route::get('/training-modules/{moduleId}/test/attempts', [AdminTrainingModuleController::class, 'testAttempts'])->whereNumber('moduleId');
         Route::post('/training-modules/{moduleId}/test/questions', [AdminTrainingModuleController::class, 'addQuestion'])->whereNumber('moduleId');
         Route::post('/training-tests/{testId}/questions/reorder', [AdminTrainingModuleController::class, 'reorderQuestions'])->whereNumber('testId');
         Route::put('/training-questions/{id}', [AdminTrainingModuleController::class, 'updateQuestion'])->whereNumber('id');
@@ -76,7 +91,10 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::put('/courses/{slug}/resources/order', [AdminTrainingController::class, 'reorderResources']);
         Route::delete('/resources/{resource}', [AdminTrainingController::class, 'destroyResource']);
         Route::get('/courses/{slug}/quiz', [AdminTrainingController::class, 'quiz']);
-        Route::post('/courses/{slug}/quiz/generate', [AdminTrainingController::class, 'generateQuiz']);
+        Route::post('/courses/{slug}/quiz/generate', [AdminTrainingController::class, 'generateQuiz'])->middleware('throttle:5,1');
+        Route::delete('/courses/{slug}/quiz/questions/{questionId}', [AdminTrainingController::class, 'destroyQuizQuestion'])->whereNumber('questionId');
+        Route::post('/courses/{slug}/quiz/publish', [AdminTrainingController::class, 'publishQuiz']);
+        Route::post('/courses/{slug}/quiz/unpublish', [AdminTrainingController::class, 'unpublishQuiz']);
         Route::put('/courses/{slug}/quiz', [AdminTrainingController::class, 'saveQuiz']);
     });
 });

@@ -21,17 +21,17 @@ class TrainingCourse extends Model
 
     public function subsections()
     {
-        return $this->hasMany(TrainingSubsection::class, 'course_id')->orderBy('sort_order');
+        return $this->hasMany(TrainingSubsection::class, 'course_id')->orderBy('sort_order')->orderBy('id');
     }
 
     public function resources()
     {
-        return $this->hasMany(TrainingResource::class, 'course_id')->whereNull('subsection_id')->orderBy('sort_order');
+        return $this->hasMany(TrainingResource::class, 'course_id')->whereNull('subsection_id')->orderBy('sort_order')->orderBy('id');
     }
 
     public function allResources()
     {
-        return $this->hasMany(TrainingResource::class, 'course_id')->orderBy('sort_order');
+        return $this->hasMany(TrainingResource::class, 'course_id')->orderBy('sort_order')->orderBy('id');
     }
 
     public function quiz()
@@ -42,5 +42,10 @@ class TrainingCourse extends Model
     public function trainingTest()
     {
         return $this->hasOne(TrainingTest::class, 'course_id');
+    }
+
+    public function publishedTrainingTest()
+    {
+        return $this->hasOne(TrainingTest::class, 'course_id')->where('is_published', true);
     }
 }

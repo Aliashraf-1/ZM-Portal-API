@@ -9,7 +9,7 @@ class TrainingProgress extends Model
 {
     use HasFactory;
 
-    protected $fillable = ['user_id', 'course_id', 'subsection_id', 'scope_key', 'seconds_spent', 'last_activity_at', 'completed_at'];
+    protected $fillable = ['user_id', 'course_id', 'subsection_id', 'resource_id', 'scope_key', 'seconds_spent', 'last_activity_at', 'completed_at'];
 
     protected function casts(): array
     {

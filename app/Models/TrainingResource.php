@@ -10,7 +10,10 @@ class TrainingResource extends Model
 {
     use HasFactory;
 
-    protected $fillable = ['course_id', 'subsection_id', 'type', 'source', 'title', 'url', 'file_path', 'mime_type', 'duration_minutes', 'sort_order', 'metadata'];
+    protected $fillable = [
+        'course_id', 'subsection_id', 'type', 'source', 'title', 'url', 'file_path', 'storage_disk',
+        'mime_type', 'duration_minutes', 'transcript_text', 'sort_order', 'metadata',
+    ];
 
     protected function casts(): array
     {
@@ -21,7 +24,11 @@ class TrainingResource extends Model
 
     public function getPublicUrlAttribute(): ?string
     {
-        if ($this->file_path) return Storage::disk('public')->url($this->file_path);
+        if ($this->file_path) {
+            $disk = $this->storage_disk ?: 'public';
+            return $disk === 'public' ? Storage::disk($disk)->url($this->file_path) : null;
+        }
+
         return $this->url;
     }
 
