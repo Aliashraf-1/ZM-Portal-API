@@ -12,10 +12,13 @@ return new class extends Migration {
         //    time. A learner must spend at least this many minutes on a resource before the
         //    next resource in the sequence unlocks. This is the per-data "required time" that
         //    the Admin configures in the module editor.
-        Schema::table('training_resources', function (Blueprint $table): void {
-            $table->unsignedSmallInteger('required_minutes')->nullable()->after('duration_minutes')
-                ->comment('Admin-set minimum learning time required before the next resource unlocks');
-        });
+        // Guarded so a re-run after a partial failure does not hit "duplicate column".
+        if (! Schema::hasColumn('training_resources', 'required_minutes')) {
+            Schema::table('training_resources', function (Blueprint $table): void {
+                $table->unsignedSmallInteger('required_minutes')->nullable()->after('duration_minutes')
+                    ->comment('Admin-set minimum learning time required before the next resource unlocks');
+            });
+        }
 
         // Backfill existing video/pdf resources so the new rule has a sensible default.
         DB::table('training_resources')
@@ -29,6 +32,12 @@ return new class extends Migration {
         //    - placement_type = 'resource' : shown inline after a specific video/pdf (resource_id).
         //    The previous unique(course_id) constraint prevented more than one test per module,
         //    so it is dropped and replaced with a composite index.
+        // MySQL needs an index on course_id to back the foreign key before the unique
+        // index can be dropped (error 1553). Add a plain index first.
+        Schema::table('training_tests', function (Blueprint $table): void {
+            $table->index('course_id', 'training_tests_course_id_idx');
+        });
+
         Schema::table('training_tests', function (Blueprint $table): void {
             $table->dropUnique('training_tests_course_id_unique');
             $table->string('placement_type', 16)->default('module')->after('course_id')
