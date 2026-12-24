@@ -17,21 +17,14 @@ class AdminController extends Controller
         return response()->json([
             'totalUsers' => User::count(),
             'totalTrainings' => TrainingCourse::where('is_active', true)->count(),
-            'totalTrainingSeconds' => (int) TrainingProgress::query()->where(function ($query): void {
-                $query->where('scope_key', 'course')->orWhere('scope_key', 'like', 'section:%');
-            })->sum('seconds_spent'),
+            'totalTrainingSeconds' => (int) TrainingProgress::sum('seconds_spent'),
             'totalApplications' => PortalApplication::count(),
         ]);
     }
 
     public function users(): JsonResponse
     {
-        $users = User::query()
-            ->withSum(['trainingProgress as total_training_seconds' => fn ($query) => $query->where(function ($scope): void {
-                $scope->where('scope_key', 'course')->orWhere('scope_key', 'like', 'section:%');
-            })], 'seconds_spent')
-            ->orderByDesc('created_at')
-            ->get();
+        $users = User::query()->withSum('trainingProgress as total_training_seconds', 'seconds_spent')->orderByDesc('created_at')->get();
         return response()->json([
             'users' => $users->map(fn (User $user): array => [
                 'id' => $user->id,

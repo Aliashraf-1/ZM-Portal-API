@@ -32,14 +32,4 @@ class User extends Authenticatable
     {
         return $this->hasMany(PortalApplication::class);
     }
-
-    public function trainingTestAttempts()
-    {
-        return $this->hasMany(TrainingTestAttempt::class);
-    }
-
-    public function trainingActivityEvents()
-    {
-        return $this->hasMany(TrainingActivityEvent::class);
-    }
 }

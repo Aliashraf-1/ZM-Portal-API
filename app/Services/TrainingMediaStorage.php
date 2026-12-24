@@ -30,18 +30,18 @@ class TrainingMediaStorage
         ],
     ];
 
-    /** @return array{path:string,mime_type:string,storage_disk:string} */
+    /** @return array{path:string,mime_type:string} */
     public function storeUploaded(UploadedFile $file, int $moduleId, string $type): array
     {
         $details = $this->inspect($file->getRealPath(), $file->getClientOriginalName(), $type);
         $name = Str::uuid().'.'.$details['extension'];
-        $path = $file->storeAs('training/'.$moduleId, $name, 'local');
+        $path = $file->storeAs('training/'.$moduleId, $name, 'public');
         if (!$path) throw new \RuntimeException('The uploaded file could not be stored. Check Hostinger storage permissions.');
 
-        return ['path' => $path, 'mime_type' => $details['mime_type'], 'storage_disk' => 'local'];
+        return ['path' => $path, 'mime_type' => $details['mime_type']];
     }
 
-    /** @return array{path:string,mime_type:string,storage_disk:string} */
+    /** @return array{path:string,mime_type:string} */
     public function storeAssembled(string $temporaryPath, string $originalName, int $moduleId, string $type): array
     {
         $details = $this->inspect($temporaryPath, $originalName, $type);
@@ -49,13 +49,13 @@ class TrainingMediaStorage
         $stream = fopen($temporaryPath, 'rb');
         if ($stream === false) throw new \RuntimeException('The assembled upload could not be opened.');
         try {
-            $stored = Storage::disk('local')->writeStream($path, $stream);
+            $stored = Storage::disk('public')->writeStream($path, $stream);
         } finally {
             fclose($stream);
         }
         if (!$stored) throw new \RuntimeException('The uploaded file could not be stored. Check Hostinger storage permissions.');
 
-        return ['path' => $path, 'mime_type' => $details['mime_type'], 'storage_disk' => 'local'];
+        return ['path' => $path, 'mime_type' => $details['mime_type']];
     }
 
     /** @return array{extension:string,mime_type:string} */

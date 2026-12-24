@@ -23,6 +23,6 @@ class TrainingSubsection extends Model
 
     public function resources()
     {
-        return $this->hasMany(TrainingResource::class, 'subsection_id')->orderBy('sort_order')->orderBy('id');
+        return $this->hasMany(TrainingResource::class, 'subsection_id')->orderBy('sort_order');
     }
 }
