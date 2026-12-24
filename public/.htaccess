@@ -4,6 +4,8 @@
     </IfModule>
 
     RewriteEngine On
+    # Training uploads are delivered by short-lived signed API URLs so learners cannot skip locks.
+    RewriteRule ^storage/training(?:/|$) - [F,L]
     RewriteCond %{HTTP:Authorization} .
     RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
     RewriteCond %{REQUEST_FILENAME} !-d

@@ -11,7 +11,7 @@ use App\Models\TrainingResource;
 use App\Models\TrainingSubsection;
 use App\Models\TrainingTest;
 use App\Services\TrainingMediaStorage;
-use Illuminate\Database\Eloquent\ModelNotFoundException;
+use App\Services\TrainingTestQuestionGenerator;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -199,7 +199,7 @@ class AdminTrainingModuleController extends Controller
             'title' => ['required', 'string', 'max:255'],
             'url' => ['required', 'url', 'max:2048'],
             'section_id' => ['nullable', 'integer', 'exists:training_subsections,id'],
-            'duration_minutes' => ['required_if:type,video', 'nullable', 'integer', 'min:1', 'max:120'],
+            'duration_minutes' => ['nullable', 'integer', 'min:1', 'max:600'],
             'sort_order' => ['sometimes', 'integer', 'min:0', 'max:10000'],
         ]);
         $section = $this->sectionForModule($module, $data['section_id'] ?? null);
@@ -211,7 +211,7 @@ class AdminTrainingModuleController extends Controller
             'url' => $data['url'],
             'file_path' => null,
             'mime_type' => null,
-            'duration_minutes' => $data['duration_minutes'] ?? null,
+            'duration_minutes' => $data['duration_minutes'] ?? (in_array($data['type'], ['pdf', 'video'], true) ? 1 : null),
             'sort_order' => $data['sort_order'] ?? ((int) $this->resourceQuery($module->id, $section?->id)->max('sort_order') + 1),
         ]);
 
@@ -226,7 +226,7 @@ class AdminTrainingModuleController extends Controller
             'title' => ['nullable', 'string', 'max:255'],
             'file' => ['required', 'file', 'max:2097152'],
             'section_id' => ['nullable', 'integer', 'exists:training_subsections,id'],
-            'duration_minutes' => ['required_if:type,video', 'nullable', 'integer', 'min:1', 'max:120'],
+            'duration_minutes' => ['nullable', 'integer', 'min:1', 'max:600'],
         ]);
         $section = $this->sectionForModule($module, $data['section_id'] ?? null);
         $fileData = $media->storeUploaded($data['file'], $module->id, $data['type']);
@@ -237,8 +237,9 @@ class AdminTrainingModuleController extends Controller
             'title' => trim((string) ($data['title'] ?? '')) ?: pathinfo($data['file']->getClientOriginalName(), PATHINFO_FILENAME),
             'url' => null,
             'file_path' => $fileData['path'],
+            'storage_disk' => $fileData['storage_disk'],
             'mime_type' => $fileData['mime_type'],
-            'duration_minutes' => $data['duration_minutes'] ?? null,
+            'duration_minutes' => $data['duration_minutes'] ?? (in_array($data['type'], ['pdf', 'video'], true) ? 1 : null),
             'sort_order' => (int) $this->resourceQuery($module->id, $section?->id)->max('sort_order') + 1,
         ]);
 
@@ -275,11 +276,12 @@ class AdminTrainingModuleController extends Controller
             'title' => ['sometimes', 'required', 'string', 'max:255'],
             'url' => ['sometimes', 'nullable', 'url', 'max:2048'],
             'section_id' => ['sometimes', 'nullable', 'integer', 'exists:training_subsections,id'],
-            'duration_minutes' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:120'],
+            'duration_minutes' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:600'],
+            'transcript_text' => ['sometimes', 'nullable', 'string', 'max:100000'],
             'sort_order' => ['sometimes', 'integer', 'min:0', 'max:10000'],
         ]);
-        if ($resource->type === 'video' && array_key_exists('duration_minutes', $data) && !$data['duration_minutes']) {
-            throw ValidationException::withMessages(['duration_minutes' => ['Enter the video duration in minutes (1–120).']]);
+        if (in_array($resource->type, ['pdf', 'video'], true) && array_key_exists('duration_minutes', $data) && !$data['duration_minutes']) {
+            throw ValidationException::withMessages(['duration_minutes' => ['Enter the required learning time in minutes (1–600).']]);
         }
         if (array_key_exists('section_id', $data)) {
             $section = $this->sectionForModule($module, $data['section_id']);
@@ -294,7 +296,7 @@ class AdminTrainingModuleController extends Controller
     public function destroyResource(int $id): JsonResponse
     {
         $resource = TrainingResource::findOrFail($id);
-        if ($resource->file_path) Storage::disk('public')->delete($resource->file_path);
+        if ($resource->file_path) Storage::disk($resource->storage_disk ?: 'public')->delete($resource->file_path);
         $resource->delete();
         return response()->json(['message' => 'Training resource deleted.']);
     }
@@ -340,7 +342,7 @@ class AdminTrainingModuleController extends Controller
             'type' => ['required', 'in:video,pdf,image'],
             'title' => ['nullable', 'string', 'max:255'],
             'section_id' => ['nullable', 'integer', 'exists:training_subsections,id'],
-            'duration_minutes' => ['required_if:type,video', 'nullable', 'integer', 'min:1', 'max:120'],
+            'duration_minutes' => ['nullable', 'integer', 'min:1', 'max:600'],
         ]);
         $module = TrainingCourse::findOrFail($data['module_id']);
         $section = $this->sectionForModule($module, $data['section_id'] ?? null);
@@ -400,8 +402,9 @@ class AdminTrainingModuleController extends Controller
             'title' => trim((string) ($data['title'] ?? '')) ?: pathinfo($data['file_name'], PATHINFO_FILENAME),
             'url' => null,
             'file_path' => $fileData['path'],
+            'storage_disk' => $fileData['storage_disk'],
             'mime_type' => $fileData['mime_type'],
-            'duration_minutes' => $data['duration_minutes'] ?? null,
+            'duration_minutes' => $data['duration_minutes'] ?? (in_array($data['type'], ['pdf', 'video'], true) ? 1 : null),
             'sort_order' => (int) $this->resourceQuery($module->id, $section?->id)->max('sort_order') + 1,
         ]);
 
@@ -414,6 +417,38 @@ class AdminTrainingModuleController extends Controller
         return response()->json(['test' => $module->trainingTest ? $this->serializeTest($module->trainingTest, true) : null]);
     }
 
+    public function generateTestQuestions(Request $request, int $moduleId, TrainingTestQuestionGenerator $generator): JsonResponse
+    {
+        $module = TrainingCourse::findOrFail($moduleId);
+        $test = $module->trainingTest()->with('questions')->firstOrFail();
+        $data = $request->validate([
+            'resource_ids' => ['required', 'array', 'min:1', 'max:20'],
+            'resource_ids.*' => ['required', 'integer', 'distinct'],
+            'question_count' => ['sometimes', 'integer', 'min:1', 'max:20'],
+        ]);
+
+        $generated = $generator->generate($module, array_map('intval', $data['resource_ids']), (int) ($data['question_count'] ?? 5));
+        $nextOrder = (int) $test->questions()->max('sort_order');
+        DB::transaction(function () use ($test, $generated, $nextOrder): void {
+            foreach ($generated as $index => $item) {
+                $test->questions()->create([
+                    'question' => $item['question'],
+                    'question_type' => 'multiple_choice',
+                    'options' => $item['options'],
+                    'correct_answer' => $item['correct_answer'],
+                    'points' => 1,
+                    'sort_order' => $nextOrder + $index + 1,
+                ]);
+            }
+        });
+
+        return response()->json([
+            'test' => $this->serializeTest($test->fresh('questions'), true),
+            'generatedCount' => count($generated),
+            'message' => 'Draft questions were added. Review them and publish when they are ready.',
+        ]);
+    }
+
     public function createTest(Request $request, int $moduleId): JsonResponse
     {
         $module = TrainingCourse::findOrFail($moduleId);
@@ -422,8 +457,15 @@ class AdminTrainingModuleController extends Controller
             'title' => ['required', 'string', 'max:255'],
             'description' => ['nullable', 'string', 'max:4000'],
             'pass_percentage' => ['sometimes', 'integer', 'min:1', 'max:100'],
+            'max_attempts' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:1000'],
+            'show_answers_after_submit' => ['sometimes', 'boolean'],
         ]);
-        $test = $module->trainingTest()->create($data + ['pass_percentage' => 70]);
+        $test = $module->trainingTest()->create($data + [
+            'pass_percentage' => 70,
+            'max_attempts' => null,
+            'show_answers_after_submit' => true,
+            'is_published' => false,
+        ]);
         return response()->json(['test' => $this->serializeTest($test->load('questions'), true)], 201);
     }
 
@@ -435,9 +477,56 @@ class AdminTrainingModuleController extends Controller
             'title' => ['sometimes', 'required', 'string', 'max:255'],
             'description' => ['sometimes', 'nullable', 'string', 'max:4000'],
             'pass_percentage' => ['sometimes', 'integer', 'min:1', 'max:100'],
+            'max_attempts' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:1000'],
+            'show_answers_after_submit' => ['sometimes', 'boolean'],
         ]);
         $test->fill($data)->save();
         return response()->json(['test' => $this->serializeTest($test->fresh('questions'), true)]);
+    }
+
+    public function publishTest(int $moduleId): JsonResponse
+    {
+        $test = TrainingCourse::findOrFail($moduleId)->trainingTest()->with('questions')->firstOrFail();
+        if ($test->questions->isEmpty()) {
+            return response()->json(['message' => 'Add at least one valid question before publishing this test.'], 422);
+        }
+
+        $test->forceFill([
+            'is_published' => true,
+            'published_snapshot' => $test->draftSnapshot(),
+        ])->save();
+
+        return response()->json(['test' => $this->serializeTest($test->fresh('questions'), true)]);
+    }
+
+    public function unpublishTest(int $moduleId): JsonResponse
+    {
+        $test = TrainingCourse::findOrFail($moduleId)->trainingTest()->with('questions')->firstOrFail();
+        $test->forceFill(['is_published' => false])->save();
+
+        return response()->json(['test' => $this->serializeTest($test->fresh('questions'), true)]);
+    }
+
+    public function testAttempts(int $moduleId): JsonResponse
+    {
+        $test = TrainingCourse::findOrFail($moduleId)->trainingTest()->firstOrFail();
+        $attempts = $test->attempts()->with('user:id,name,email')->orderByDesc('created_at')->limit(250)->get();
+
+        return response()->json([
+            'attempts' => $attempts->map(static fn ($attempt): array => [
+                'id' => $attempt->id,
+                'user' => $attempt->user ? ['id' => $attempt->user->id, 'name' => $attempt->user->name, 'email' => $attempt->user->email] : null,
+                'attemptNumber' => (int) $attempt->attempt_number,
+                'status' => $attempt->status,
+                'score' => $attempt->score,
+                'pointsEarned' => $attempt->points_earned,
+                'pointsTotal' => $attempt->points_total,
+                'passed' => $attempt->passed,
+                'startedAt' => $attempt->started_at,
+                'submittedAt' => $attempt->submitted_at,
+                'questions' => $attempt->result_snapshot ?? [],
+            ])->values(),
+        ]);
     }
 
     public function deleteTest(int $moduleId): JsonResponse
@@ -532,7 +621,9 @@ class AdminTrainingModuleController extends Controller
 
     private function serializeResource(TrainingResource $resource): array
     {
-        $url = $resource->file_path ? '/storage/'.$resource->file_path : $resource->url;
+        $url = $resource->file_path
+            ? (($resource->storage_disk ?: 'public') === 'public' ? '/storage/'.$resource->file_path : null)
+            : $resource->url;
         return [
             'id' => $resource->id,
             'module_id' => (int) $resource->course_id,
@@ -543,8 +634,11 @@ class AdminTrainingModuleController extends Controller
             'url' => $url,
             'public_url' => $resource->file_path ? $resource->public_url : $resource->url,
             'file_path' => $resource->file_path,
+            'storage_disk' => $resource->storage_disk ?: 'public',
             'mime_type' => $resource->mime_type,
             'duration_minutes' => $resource->duration_minutes,
+            'transcript_text' => $resource->transcript_text,
+            'has_transcript' => trim((string) $resource->transcript_text) !== '',
             'sort_order' => (int) $resource->sort_order,
         ];
     }
@@ -557,6 +651,10 @@ class AdminTrainingModuleController extends Controller
             'title' => $test->title,
             'description' => $test->description,
             'pass_percentage' => (int) $test->pass_percentage,
+            'is_published' => (bool) $test->is_published,
+            'has_unpublished_changes' => $test->hasUnpublishedChanges(),
+            'max_attempts' => $test->max_attempts,
+            'show_answers_after_submit' => (bool) $test->show_answers_after_submit,
             'questions' => $test->questions->map(fn (TrainingQuestion $question): array => $this->serializeQuestion($question, $includeAnswers))->values(),
         ];
     }
