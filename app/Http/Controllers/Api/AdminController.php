@@ -164,12 +164,21 @@ class AdminController extends Controller
                 'name' => $user->name,
                 'email' => $user->email,
                 'role' => $user->role,
+                'selectedRoleId' => $user->selected_role_id,
+                'roles' => $user->role === 'admin'
+                    ? []
+                    : $user->loadMissing('roles')->roles->map(fn ($role): array => [
+                        'id' => $role->id,
+                        'name' => $role->name,
+                        'slug' => $role->slug,
+                    ])->values(),
                 'createdAt' => $user->created_at,
             ],
             'summary' => [
                 'totalTrainingSeconds' => $totalSeconds,
                 'modulesCompleted' => $completedCount,
-                'modulesTotal' => $modules->count(),
+                // $modules is a plain array (built with `$modules[] = ...`), so use count(), not ->count().
+                'modulesTotal' => count($modules),
             ],
             'modules' => $modules,
             'visits' => $visits,

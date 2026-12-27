@@ -21,6 +21,45 @@ class TrainingController extends Controller
         return $user->role === 'admin';
     }
 
+    /**
+     * IDs of sections the learner may see, filtered by their selected role (#3/#4).
+     *
+     * Returns null when there is NO restriction: admins, and learners who have not yet picked a
+     * role (so existing content keeps working until roles are configured). When a role IS selected,
+     * a section is visible if it has no role assignment (visible to every role) or if the selected
+     * role is one of its assigned roles.
+     */
+    private function accessibleSectionIds(User $user): ?array
+    {
+        if ($this->isAdmin($user)) return null;
+        if (! $user->selected_role_id) return null;
+
+        return TrainingSubsection::query()
+            ->leftJoin('training_role_sections', 'training_role_sections.subsection_id', '=', 'training_subsections.id')
+            ->where(function ($query) use ($user): void {
+                $query->whereNull('training_role_sections.id')
+                    ->orWhere('training_role_sections.role_id', $user->selected_role_id);
+            })
+            ->pluck('training_subsections.id')
+            ->all();
+    }
+
+    /**
+     * Whether the learner may open this course. A course is visible if it has at least one
+     * accessible section, or it has no sections at all (module-level resources only).
+     */
+    private function courseAccessible(User $user, TrainingCourse $course): bool
+    {
+        $filter = $this->accessibleSectionIds($user);
+        if ($filter === null) return true;
+
+        if ($course->subsections->isEmpty()) return true;
+
+        return $course->subsections->contains(
+            fn (TrainingSubsection $section): bool => in_array($section->id, $filter, true)
+        );
+    }
+
     public function index(Request $request): JsonResponse
     {
         $user = $request->user();
@@ -30,7 +69,10 @@ class TrainingController extends Controller
             ->with(['resources', 'subsections.resources', 'trainingTest.questions', 'finalTest.questions'])
             ->orderBy('sort_order')
             ->orderBy('id')
-            ->get();
+            ->get()
+            // Only show courses the learner's selected role can access (#3/#4).
+            ->filter(fn (TrainingCourse $course): bool => $this->courseAccessible($user, $course))
+            ->values();
 
         $progress = $this->progressRows($user, $courses);
         // The first module is always open. Each later module opens once the previous one's
@@ -65,6 +107,11 @@ class TrainingController extends Controller
             return response()->json(['message' => 'Complete the previous training time requirement and test to unlock this module.'], 403);
         }
 
+        // Role scope (#3/#4): a learner may only open a course their selected role can access.
+        if (!$this->courseAccessible($user, $course)) {
+            return response()->json(['message' => 'This module is not available for your selected role.'], 403);
+        }
+
         // Record a server-side activity baseline so heartbeat time can be capped to real elapsed
         // time rather than letting a client unlock modules by replaying large `seconds` values.
         $activity = TrainingProgress::query()->firstOrCreate(
@@ -89,10 +136,12 @@ class TrainingController extends Controller
         $user = $request->user();
         $courses = TrainingCourse::query()
             ->where('is_active', true)
-            ->with('trainingTest:id,course_id')
+            ->with(['trainingTest:id,course_id', 'subsections'])
             ->orderBy('sort_order')
             ->orderBy('id')
-            ->get();
+            ->get()
+            ->filter(fn (TrainingCourse $course): bool => $this->courseAccessible($user, $course))
+            ->values();
         $progress = $this->progressRows($user, $courses);
         $result = [];
         $totalSeconds = 0;
@@ -159,22 +208,6 @@ class TrainingController extends Controller
         return $seconds >= (int) $course->estimated_minutes * 60;
     }
 
-    /**
-     * One flat, ordered sequence of every resource in a module: module-level resources first,
-     * then each active section's resources in section order. Gating runs across this whole list,
-     * so the next item only opens once the previous item (anywhere in the module) is complete.
-     */
-    public function moduleSequence(TrainingCourse $course): Collection
-    {
-        $course->loadMissing(['resources', 'subsections.resources']);
-        $sequence = collect($course->resources->sortBy('sort_order')->values()->all());
-        foreach ($course->subsections->where('is_active', true)->sortBy('sort_order') as $section) {
-            $sequence = $sequence->merge($section->resources->sortBy('sort_order')->values()->all());
-        }
-
-        return $sequence->values();
-    }
-
     public function courseSeconds(User $user, TrainingCourse $course): int
     {
         return (int) TrainingProgress::query()
@@ -207,14 +240,32 @@ class TrainingController extends Controller
     }
 
     /**
+     * The ordered list of resources that share a "group" with $resource. Grouping is
+     * per-section: resources inside a section gate against each other, and module-level
+     * resources (no section) form their own group. This makes the lock logic live *inside*
+     * each section — the first item in any group is always unlocked, later items stay locked
+     * until the previous item in the same group satisfies its admin-set required time.
+     */
+    public function resourceGroupSequence(TrainingResource $resource): Collection
+    {
+        $resource->loadMissing(['subsection.resources', 'course.resources']);
+        if ($resource->subsection_id && $resource->subsection) {
+            return $resource->subsection->resources->sortBy('sort_order')->values();
+        }
+        return $resource->course
+            ? $resource->course->resources->sortBy('sort_order')->values()
+            : collect([$resource]);
+    }
+
+    /**
      * Whether a learner may access a resource, given the admin-set sequence order.
      * The first resource in a group is always unlocked; every later resource is locked until
-     * the immediately preceding resource in the group is completed. Admins always unlocked.
+     * the immediately preceding resource in the *same group* is completed. Admins always unlocked.
      */
-    public function isResourceUnlocked(User $user, TrainingResource $resource, Collection $sequence): bool
+    public function isResourceUnlocked(User $user, TrainingResource $resource, ?Collection $sequence = null): bool
     {
         if ($this->isAdmin($user)) return true;
-        // $sequence must be the module-wide ordered list from moduleSequence().
+        $sequence = $sequence ?? $this->resourceGroupSequence($resource);
         $index = $sequence->search(fn (TrainingResource $item): bool => $item->id === $resource->id);
         if ($index === false || $index <= 0) return true;
         $previous = $sequence[$index - 1];
@@ -254,20 +305,24 @@ class TrainingController extends Controller
 
         // Module-level resources (top-level, not inside a section).
         $moduleResources = $course->resources;
-        // One sequence across the whole module, so gating carries from module items into sections.
-        $sequence = $unlocked ? $this->moduleSequence($course) : collect();
         $resources = $unlocked
-            ? $moduleResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $isAdmin, $sequence))->values()
+            ? $moduleResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $isAdmin))->values()
             : collect();
 
         $sections = collect();
 
         if ($withSections && $unlocked) {
             $sectionProgress = $progressRows ?? $user->trainingProgress()->where('course_id', $course->id)->get();
+            // Filter sections by the learner's selected role (#3/#4). $accessible is null when there
+            // is no restriction (admin / no role picked), so every active section is kept.
+            $accessible = $this->accessibleSectionIds($user);
             $sections = $course->subsections
                 ->where('is_active', true)
+                ->when($accessible !== null, fn ($collection) => $collection->filter(
+                    fn (TrainingSubsection $section): bool => in_array($section->id, $accessible, true)
+                ))
                 ->values()
-                ->map(function (TrainingSubsection $section) use ($sectionProgress, $user, $isAdmin, $sequence): array {
+                ->map(function (TrainingSubsection $section) use ($sectionProgress, $user, $isAdmin): array {
                     $secondsInSection = (int) $sectionProgress
                         ->where('subsection_id', $section->id)
                         ->sum('seconds_spent');
@@ -282,7 +337,7 @@ class TrainingController extends Controller
                         'estimatedMinutes' => (int) $section->estimated_minutes,
                         'progressSeconds' => $secondsInSection,
                         'isCompleted' => $secondsInSection >= (int) $section->estimated_minutes * 60,
-                        'resources' => $sectionResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $isAdmin, $sequence))->values(),
+                        'resources' => $sectionResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $isAdmin))->values(),
                     ];
                 });
         }
@@ -325,7 +380,7 @@ class TrainingController extends Controller
         return $data;
     }
 
-    private function serializeResource(TrainingResource $resource, User $user, bool $isAdmin, Collection $sequence): array
+    private function serializeResource(TrainingResource $resource, User $user, bool $isAdmin): array
     {
         $url = $resource->file_path ? '/storage/'.$resource->file_path : $resource->url;
         $requiredMinutes = (int) ($resource->required_minutes ?? 0);
@@ -353,7 +408,9 @@ class TrainingController extends Controller
             'requiredMinutes' => $requiredMinutes,
             'progressSeconds' => $seconds,
             'isCompleted' => $completed,
-            'isUnlocked' => $this->isResourceUnlocked($user, $resource, $sequence),
+            // Gating is per-section (and per module-level group): the first item in the group is
+            // unlocked; later items unlock only after the previous item in the same group is done.
+            'isUnlocked' => $this->isResourceUnlocked($user, $resource),
             'sortOrder' => (int) $resource->sort_order,
             'mimeType' => $resource->mime_type,
             'metadata' => $resource->metadata,

@@ -7,6 +7,7 @@ use App\Http\Controllers\Api\TrainingAssessmentController;
 use App\Http\Controllers\Api\ApplicationController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\ProgressController;
+use App\Http\Controllers\Api\RoleController;
 use App\Http\Controllers\Api\TrainingController;
 use Illuminate\Support\Facades\Route;
 
@@ -15,6 +16,7 @@ Route::prefix('auth')->group(function (): void {
     Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
     Route::middleware('auth:sanctum')->group(function (): void {
         Route::get('/me', [AuthController::class, 'me']);
+        Route::post('/select-role', [AuthController::class, 'selectRole']);
         Route::post('/logout', [AuthController::class, 'logout']);
     });
 });
@@ -37,7 +39,15 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::get('/dashboard', [AdminController::class, 'dashboard']);
         Route::get('/users', [AdminController::class, 'users']);
         Route::get('/users/{userId}', [AdminController::class, 'userDetail'])->whereNumber('userId');
+        Route::post('/users/{userId}/roles', [RoleController::class, 'syncUserRoles'])->whereNumber('userId');
         Route::get('/applications', [AdminController::class, 'applications']);
+
+        // Role management (#3/#4).
+        Route::get('/roles', [RoleController::class, 'index']);
+        Route::post('/roles', [RoleController::class, 'store']);
+        Route::put('/roles/{id}', [RoleController::class, 'update'])->whereNumber('id');
+        Route::delete('/roles/{id}', [RoleController::class, 'destroy'])->whereNumber('id');
+        Route::post('/roles/{id}/sections', [RoleController::class, 'syncSections'])->whereNumber('id');
         // New editable training modules. Existing /courses and applicant-quiz routes remain as
         // compatibility endpoints for already deployed clients.
         Route::get('/training-modules', [AdminTrainingModuleController::class, 'index']);
@@ -65,6 +75,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
 
         Route::get('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'getTest'])->whereNumber('moduleId');
         Route::post('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'createTest'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/test/generate', [AdminTrainingModuleController::class, 'generateTest'])->whereNumber('moduleId');
         Route::put('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'updateTest'])->whereNumber('moduleId');
         Route::delete('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'deleteTest'])->whereNumber('moduleId');
         Route::put('/training-tests/{testId}', [AdminTrainingModuleController::class, 'updateTestById'])->whereNumber('testId');

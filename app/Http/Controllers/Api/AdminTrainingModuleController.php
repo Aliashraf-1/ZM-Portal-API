@@ -463,6 +463,192 @@ class AdminTrainingModuleController extends Controller
         return response()->json(['test' => $this->serializeTest($test->load('questions'), true)], 201);
     }
 
+    /**
+     * Auto-generate a test (and its questions) from the module's content using an
+     * OpenAI-compatible chat completions API (#2). The API base URL, key, and model are
+     * configured in .env (OPENAI_BASE_URL, OPENAI_API_KEY, OPENAI_MODEL). When no key is
+     * configured, the admin is told to create questions manually — manual creation always
+     * works and needs no external service.
+     *
+     * Accepts: title, placement_type (module|final|resource), resource_id, count,
+     * question_type (multiple_choice|true_false), pass_percentage.
+     */
+    public function generateTest(Request $request, int $moduleId): JsonResponse
+    {
+        $module = TrainingCourse::findOrFail($moduleId);
+        $data = $request->validate([
+            'title' => ['sometimes', 'string', 'max:255'],
+            'placement_type' => ['sometimes', 'in:module,final,resource'],
+            'resource_id' => ['sometimes', 'nullable', 'integer', 'exists:training_resources,id'],
+            'count' => ['sometimes', 'integer', 'min:1', 'max:20'],
+            'question_type' => ['sometimes', 'in:multiple_choice,true_false'],
+            'pass_percentage' => ['sometimes', 'integer', 'min:1', 'max:100'],
+        ]);
+
+        $apiKey = config('services.openai.key');
+        if (! $apiKey) {
+            return response()->json([
+                'message' => 'AI test generation needs an API key. Set OPENAI_API_KEY (and OPENAI_BASE_URL / OPENAI_MODEL) in the backend .env, or create questions manually — manual creation needs no key.',
+            ], 422);
+        }
+
+        $placement = $data['placement_type'] ?? 'module';
+        $count = $data['count'] ?? 5;
+        $questionType = $data['question_type'] ?? 'multiple_choice';
+
+        if ($placement === 'module' && $module->trainingTest()->exists()) {
+            return response()->json(['message' => 'This module already has a module-level test.'], 409);
+        }
+        if ($placement === 'resource' && ! $data['resource_id']) {
+            return response()->json(['message' => 'Choose a video or PDF to place this test after.'], 422);
+        }
+
+        $content = $this->moduleContentForGeneration($module);
+        $prompt = $this->buildGenerationPrompt($content, $count, $questionType);
+
+        $questions = $this->callOpenAi($prompt);
+        if ($questions === null) {
+            return response()->json(['message' => 'The AI service could not generate questions. Check the API key and model settings.'], 502);
+        }
+
+        $test = $module->trainingTests()->create([
+            'course_id' => $module->id,
+            'placement_type' => $placement,
+            'resource_id' => $placement === 'resource' ? (int) $data['resource_id'] : null,
+            'title' => $data['title'] ?: ($placement === 'final' ? 'Final assessment' : 'Module knowledge check'),
+            'description' => "Auto-generated from this module's content.",
+            'pass_percentage' => $data['pass_percentage'] ?? 70,
+            'sort_order' => (int) $module->trainingTests()->max('sort_order') + 1,
+        ]);
+
+        foreach ($questions as $index => $question) {
+            $test->questions()->create($this->normalizeGeneratedQuestion($question, $questionType, $index));
+        }
+
+        return response()->json(['test' => $this->serializeTest($test->fresh('questions'), true)], 201);
+    }
+
+    /**
+     * Gather the module's textual content (section text + resource titles) for the AI prompt.
+     */
+    private function moduleContentForGeneration(TrainingCourse $module): string
+    {
+        $module->loadMissing(['subsections.resources', 'resources']);
+        $lines = [];
+        if ($module->overview) {
+            $lines[] = 'Module overview: '.$module->overview;
+        }
+        foreach ($module->subsections as $section) {
+            $lines[] = '### '.$section->title;
+            if ($section->content) $lines[] = $section->content;
+            foreach ($section->resources as $resource) {
+                $lines[] = '- '.$resource->title.' ('.$resource->type.')';
+            }
+        }
+        foreach ($module->resources as $resource) {
+            $lines[] = '- '.$resource->title.' ('.$resource->type.')';
+        }
+        return implode("\n", $lines);
+    }
+
+    private function buildGenerationPrompt(string $content, int $count, string $questionType): string
+    {
+        $typeInstruction = $questionType === 'true_false'
+            ? 'Each question must be true/false with a boolean correct answer.'
+            : 'Each question must be multiple-choice with 4 options and exactly one correct option.';
+
+        return 'You are a training assessment author. Based on the module content below, create '.$count.
+            ' assessment questions. '.$typeInstruction.' Return ONLY a JSON object with a "questions" array. '.
+            'Each item must have: "question" (string), "options" (array of strings; for true/false use ["True","False"]), '.
+            'and "correct_answer" (string, one of the options). Do not include any text outside the JSON.\n\n'.
+            'MODULE CONTENT:\n'.$content;
+    }
+
+    /**
+     * Call an OpenAI-compatible chat completions endpoint and return the parsed questions,
+     * or null on failure.
+     */
+    private function callOpenAi(string $prompt): ?array
+    {
+        $baseUrl = rtrim((string) config('services.openai.url', 'https://api.openai.com/v1'), '/');
+        $model = (string) config('services.openai.model', 'gpt-4o-mini');
+        $key = config('services.openai.key');
+
+        $payload = json_encode([
+            'model' => $model,
+            'messages' => [
+                ['role' => 'system', 'content' => 'You return strict JSON only.'],
+                ['role' => 'user', 'content' => $prompt],
+            ],
+            'temperature' => 0.4,
+            'response_format' => ['type' => 'json_object'],
+        ]);
+
+        $response = null;
+        try {
+            $response = file_get_contents(
+                $baseUrl.'/chat/completions',
+                false,
+                stream_context_create([
+                    'http' => [
+                        'method' => 'POST',
+                        'header' => "Content-Type: application/json\r\nAuthorization: Bearer ".$key."\r\n",
+                        'content' => $payload,
+                        'timeout' => 60,
+                    ],
+                ])
+            );
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        if (! $response) return null;
+        $decoded = json_decode($response, true);
+        $text = $decoded['choices'][0]['message']['content'] ?? '';
+        if (! is_string($text) || trim($text) === '') return null;
+
+        $parsed = json_decode($text, true);
+        return is_array($parsed) ? ($parsed['questions'] ?? []) : null;
+    }
+
+    /**
+     * Normalize an AI-generated question into the database shape, validating options/answers.
+     */
+    private function normalizeGeneratedQuestion(array $question, string $questionType, int $index): array
+    {
+        $q = trim((string) ($question['question'] ?? ''));
+        $options = array_values(array_filter(array_map(
+            fn ($value) => trim((string) $value),
+            (array) ($question['options'] ?? [])
+        ), fn ($value) => $value !== ''));
+        $answer = trim((string) ($question['correct_answer'] ?? ''));
+
+        // Fall back to a sensible default so a partially-formed item never breaks the batch.
+        if ($q === '') $q = 'Question '.($index + 1);
+
+        if ($questionType === 'true_false') {
+            $options = ['True', 'False'];
+            $answer = mb_strtolower($answer) === 'false' ? 'False' : 'True';
+        } else {
+            if (count($options) < 2) {
+                $options = ['Option A', 'Option B', 'Option C', 'Option D'];
+            }
+            if ($answer === '') $answer = $options[0];
+            $matches = array_filter($options, fn ($option) => mb_strtolower($option) === mb_strtolower($answer));
+            if ($matches === []) $answer = $options[0];
+            else $answer = (string) array_values($matches)[0];
+        }
+
+        return [
+            'question' => $q,
+            'question_type' => $questionType,
+            'options' => $questionType === 'true_false' ? ['True', 'False'] : $options,
+            'correct_answer' => $answer,
+            'points' => 1,
+            'sort_order' => $index + 1,
+        ];
+    }
+
     public function updateTest(Request $request, int $moduleId): JsonResponse
     {
         $module = TrainingCourse::findOrFail($moduleId);

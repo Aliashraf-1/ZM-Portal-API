@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\TrainingRole;
 use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -50,6 +51,33 @@ class AuthController extends Controller
         return response()->json(['user' => $this->safeUser($request->user())]);
     }
 
+    /**
+     * Learner picks the role they are acting as. Their module/section access is then filtered
+     * by this role. Admins are unaffected (they always see everything).
+     */
+    public function selectRole(Request $request): JsonResponse
+    {
+        $user = $request->user();
+        $data = $request->validate([
+            'role_id' => ['nullable', 'integer'],
+        ]);
+
+        if (!empty($data['role_id'])) {
+            // The role must be assigned to this user (admins may pick any role).
+            $role = TrainingRole::findOrFail($data['role_id']);
+            if ($user->role !== 'admin' && ! $user->roles()->whereKey($role->id)->exists()) {
+                return response()->json(['message' => 'That role has not been assigned to you.'], 403);
+            }
+            $user->selected_role_id = $role->id;
+            $user->save();
+        } else {
+            $user->selected_role_id = null;
+            $user->save();
+        }
+
+        return response()->json(['user' => $this->safeUser($user)]);
+    }
+
     public function logout(Request $request): JsonResponse
     {
         $request->user()?->currentAccessToken()?->delete();
@@ -58,6 +86,24 @@ class AuthController extends Controller
 
     private function safeUser(User $user): array
     {
-        return $user->only(['id', 'name', 'email', 'role', 'created_at']);
+        // Admins have no role restriction; everyone else exposes their assigned roles + the
+        // currently selected one so the UI can offer a role picker after login.
+        $roles = $user->role === 'admin'
+            ? collect()
+            : $user->loadMissing('roles')->roles->map(fn (TrainingRole $role): array => [
+                'id' => $role->id,
+                'name' => $role->name,
+                'slug' => $role->slug,
+            ]);
+
+        return [
+            'id' => $user->id,
+            'name' => $user->name,
+            'email' => $user->email,
+            'role' => $user->role,
+            'selectedRoleId' => $user->selected_role_id,
+            'roles' => $roles->values(),
+            'created_at' => $user->created_at,
+        ];
     }
 }

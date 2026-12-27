@@ -83,10 +83,9 @@ class TrainingAssessmentController extends Controller
         if (!$this->trainingController->isUnlocked($user, $course)) return false;
 
         if ($test->isResourcePlaced() && $test->resource_id) {
-            $group = $test->resource->subsection_id
-                ? $course->allResources()->where('subsection_id', $test->resource->subsection_id)->get()
-                : $course->resources->all();
-            return $this->trainingController->isResourceUnlocked($user, $test->resource, collect($group));
+            // Per-section gating: the resource-placed test opens only once the previous
+            // resource in the same group (section or module-level) has been completed.
+            return $this->trainingController->isResourceUnlocked($user, $test->resource);
         }
 
         if ($test->isFinal()) {
