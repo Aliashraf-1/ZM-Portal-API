@@ -106,11 +106,14 @@ class RoleController extends Controller
     {
         $user = User::findOrFail($userId);
         $data = $request->validate([
-            'role_ids' => ['required', 'array'],
+            // `sometimes|array` (not `required`) so an admin can clear all roles by sending
+            // an empty array — Laravel's `required` rule rejects empty arrays.
+            'role_ids' => ['sometimes', 'array'],
             'role_ids.*' => ['integer'],
         ]);
 
-        $validIds = TrainingRole::whereIn('id', $data['role_ids'])->pluck('id')->all();
+        $roleIds = $data['role_ids'] ?? [];
+        $validIds = TrainingRole::whereIn('id', $roleIds)->pluck('id')->all();
 
         $user->roles()->sync($validIds);
 

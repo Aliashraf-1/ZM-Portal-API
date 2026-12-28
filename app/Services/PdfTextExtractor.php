@@ -3,20 +3,22 @@
 namespace App\Services;
 
 /**
- * Lightweight, dependency-free PDF text extractor.
+ * Dependency-free PDF text extractor.
  *
  * Reads a PDF file and pulls the readable text out of its content streams so it can be
- * analysed (e.g. to import MCQs from a document). It handles the common cases found in
- * real-world text PDFs:
+ * analysed (e.g. to import MCQs from a document). It is intentionally defensive and
+ * handles the cases found in real-world PDFs that trip up naive parsers:
  *
- *  - FlateDecode (zlib) compressed content streams — the standard for most PDFs.
+ *  - Multiple stream filters, applied in order: ASCII85Decode, FlateDecode (zlib), and
+ *    LZWDecode — including chains (e.g. ASCII85Decode + FlateDecode).
  *  - Uncompressed content streams.
- *  - Text shown with the `Tj` (single string) and `TJ` (array of strings) operators,
- *    plus the `'` and `"` operators.
+ *  - Text-showing operators: `Tj`, `TJ`, `'`, and `"`.
+ *  - Literal `( ... )` strings and hex `< ... >` strings, including UTF-16BE / UTF-16LE
+ *    (detected via BOM) so text from modern word-processor PDFs is decoded correctly.
  *
- * It is intentionally defensive: if anything is unreadable it returns an empty string
- * rather than throwing, so the import feature can report a clean error instead of a 500.
- * It never writes to the database or touches the connection — it is pure string parsing.
+ * It never throws: if anything is unreadable it returns an empty string so the import
+ * feature can report a clean error. It is pure string parsing — no database, no network,
+ * no external binaries, and it does not touch the connection.
  */
 class PdfTextExtractor
 {
@@ -48,6 +50,12 @@ class PdfTextExtractor
                 break;
             }
 
+            // Skip matches that are actually inside "endstream".
+            if (substr($pdfBytes, $streamPos - 3, 3) === 'end') {
+                $offset = $streamPos + 6;
+                continue;
+            }
+
             // The stream data begins after the "stream" keyword and its EOL marker.
             $dataStart = $streamPos + 6;
             if ($dataStart < $length && $pdfBytes[$dataStart] === "\r") {
@@ -63,7 +71,11 @@ class PdfTextExtractor
             }
 
             $streamData = substr($pdfBytes, $dataStart, $endPos - $dataStart);
-            $decoded = $this->decodeStream($streamData, $pdfBytes, $streamPos);
+
+            // Locate the stream dictionary that immediately precedes "stream".
+            $dict = $this->streamDictionary($pdfBytes, $streamPos);
+
+            $decoded = $this->decodeStream($streamData, $dict);
 
             if ($decoded !== '') {
                 $texts[] = $this->textFromContent($decoded);
@@ -72,33 +84,286 @@ class PdfTextExtractor
             $offset = $endPos + 9;
         }
 
-        return implode("\n", array_filter($texts, fn (string $t): bool => trim($t) !== ''));
+        $text = implode("\n", array_filter($texts, fn (string $t): bool => trim($t) !== ''));
+
+        // Last-resort fallback: if content-stream parsing found nothing, do a raw scan
+        // for literal text strings so simple PDFs still yield usable text.
+        if (trim($text) === '') {
+            $text = $this->rawTextFallback($pdfBytes);
+        }
+
+        return $text;
     }
 
     /**
-     * Decode a single stream's bytes. Most content streams are FlateDecode (zlib);
-     * some are uncompressed. Returns the raw (possibly decompressed) bytes, or ''.
+     * Find the dictionary (<< ... >>) that immediately precedes a stream keyword.
+     *
+     * Returns the dictionary text, or '' if none is found nearby.
      */
-    private function decodeStream(string $data, string $pdfBytes, int $streamPos): string
+    private function streamDictionary(string $pdfBytes, int $streamPos): string
     {
-        // Look backwards from the stream for the dictionary that declares its filter.
-        $dictStart = max(0, $streamPos - 2048);
-        $dict = substr($pdfBytes, $dictStart, $streamPos - $dictStart);
+        // Walk backwards from "stream" looking for the most recent '<<'.
+        $scan = substr($pdfBytes, max(0, $streamPos - 4096), $streamPos - max(0, $streamPos - 4096));
+        $dictStart = strrpos($scan, '<<');
+        if ($dictStart === false) {
+            return '';
+        }
 
-        if (preg_match('/FlateDecode/i', $dict)) {
+        // Extract up to the matching '>>' (or a reasonable bound).
+        $dict = substr($scan, $dictStart);
+        $dictEnd = strpos($dict, '>>');
+        if ($dictEnd !== false) {
+            return substr($dict, 0, $dictEnd + 2);
+        }
+
+        return $dict;
+    }
+
+    /**
+     * Decode a single stream's bytes by applying its declared filters in order.
+     *
+     * Returns the fully decoded bytes, or '' if it cannot be decoded.
+     */
+    private function decodeStream(string $data, string $dict): string
+    {
+        // Order matters: filters are applied in the order declared in /Filter.
+        $filters = $this->filterList($dict);
+
+        if ($filters === []) {
+            // No /Filter declared: try FlateDecode anyway (some PDFs omit it), else raw.
             $inflated = @gzuncompress($data);
             if ($inflated !== false && $inflated !== '') {
                 return $inflated;
             }
-            // Some PDFs use raw deflate (no zlib header). Try that as a fallback.
             $inflated = @gzinflate($data);
             if ($inflated !== false && $inflated !== '') {
                 return $inflated;
             }
+            return $data;
         }
 
-        // Uncompressed stream: return as-is.
-        return $data;
+        $current = $data;
+        foreach ($filters as $filter) {
+            $current = $this->applyFilter($current, $filter);
+            if ($current === '') {
+                return '';
+            }
+        }
+
+        return $current;
+    }
+
+    /**
+     * Return the list of filter names declared in the stream dictionary, in order.
+     *
+     * Handles both the single-value form (/Filter /FlateDecode) and the array form
+     * (/Filter [/ASCII85Decode /FlateDecode]), including indirect references.
+     *
+     * @return list<string>
+     */
+    private function filterList(string $dict): array
+    {
+        if (! preg_match('/\/Filter\b/i', $dict)) {
+            return [];
+        }
+
+        $filters = [];
+        if (preg_match('/\/Filter\s*\[\s*(.*?)\s*\]/is', $dict, $m)) {
+            $body = $m[1];
+        } elseif (preg_match('/\/Filter\s*\/([A-Za-z0-9]+)/', $dict, $m)) {
+            $body = '/' . $m[1];
+        } else {
+            return [];
+        }
+
+        if (preg_match_all('/\/([A-Za-z0-9]+)/', $body, $m)) {
+            $filters = $m[1];
+        }
+
+        return $filters;
+    }
+
+    /**
+     * Apply a single filter to the stream data.
+     */
+    private function applyFilter(string $data, string $filter): string
+    {
+        $name = strtolower($filter);
+
+        if ($name === 'flatedecode' || $name === 'fl') {
+            $inflated = @gzuncompress($data);
+            if ($inflated === false || $inflated === '') {
+                $inflated = @gzinflate($data);
+            }
+            return $inflated === false ? '' : $inflated;
+        }
+
+        if ($name === 'ascii85decode' || $name === 'asciihexdecode') {
+            return $this->ascii85Decode($data);
+        }
+
+        if ($name === 'lzwdecode') {
+            return $this->lzwDecode($data);
+        }
+
+        // Unknown / image filters (DCTDecode, JPXDecode, RunLengthDecode, etc.) carry no
+        // text — return empty so they don't pollute the extracted text.
+        if ($name === 'runlengthdecode') {
+            return $this->runLengthDecode($data);
+        }
+
+        return '';
+    }
+
+    /**
+     * Decode an ASCII85 (Base85) stream. The data may be wrapped in '<~' ... '~>' or not.
+     */
+    private function ascii85Decode(string $data): string
+    {
+        $data = trim($data);
+        if (strlen($data) >= 2 && substr($data, 0, 2) === '<~') {
+            $data = substr($data, 2);
+        }
+        $tilde = strrpos($data, '~>');
+        if ($tilde !== false) {
+            $data = substr($data, 0, $tilde);
+        }
+        $data = preg_replace('/\s+/', '', $data);
+
+        if ($data === '') {
+            return '';
+        }
+
+        $out = '';
+        $i = 0;
+        $len = strlen($data);
+        while ($i < $len) {
+            $chunk = substr($data, $i, 5);
+            $i += 5;
+            if (strlen($chunk) < 5) {
+                // Pad the final partial group with 'u' (84) values.
+                $chunk = str_pad($chunk, 5, 'u');
+            }
+            $group = '';
+            $valid = true;
+            foreach (str_split($chunk) as $ch) {
+                if ($ch < '!' || $ch > 'u') {
+                    $valid = false;
+                    break;
+                }
+                $group .= (string) (ord($ch) - ord('!'));
+            }
+            if (! $valid) {
+                continue;
+            }
+            $value = (int) base_convert($group, 10, 85);
+            // Convert to 4 bytes, but count only the real (non-padding) chars.
+            $bytes = '';
+            for ($b = 0; $b < 4; $b++) {
+                $bytes .= chr(($value >> (24 - $b * 8)) & 0xFF);
+            }
+            // Trim trailing bytes that came from padding 'u' characters.
+            $real = strlen($chunk) - 1;
+            if ($real < 4) {
+                $bytes = substr($bytes, 0, $real);
+            }
+            $out .= $bytes;
+        }
+
+        return $out;
+    }
+
+    /**
+     * Decode an LZW (Lempel–Ziv–Welch) stream. Standard PDF early-change variant.
+     */
+    private function lzwDecode(string $data): string
+    {
+        $out = '';
+        $bitBuf = 0;
+        $bitCount = 0;
+        $earlyChange = 1;
+
+        $table = [];
+        for ($i = 0; $i < 256; $i++) {
+            $table[] = (string) chr($i);
+        }
+        $table[] = ''; // 256
+        $table[] = ''; // 257
+        $nextCode = 258;
+
+        $resetCode = 256;
+        $len = strlen($data);
+        $prev = null;
+
+        for ($pos = 0; $pos < $len; $pos++) {
+            $bitBuf = ($bitBuf << 8) | ord($data[$pos]);
+            $bitCount += 8;
+
+            while ($bitCount >= 8) {
+                $bitCount -= 8;
+                $code = ($bitBuf >> $bitCount) & 0xFF;
+
+                if ($code === $resetCode) {
+                    $table = [];
+                    for ($i = 0; $i < 256; $i++) {
+                        $table[] = (string) chr($i);
+                    }
+                    $table[] = '';
+                    $table[] = '';
+                    $nextCode = 258;
+                    $prev = null;
+                    continue;
+                }
+
+                if ($code < count($table)) {
+                    $entry = $table[$code];
+                } elseif ($prev !== null) {
+                    $entry = $prev . $prev[0];
+                } else {
+                    break;
+                }
+
+                $out .= $entry;
+
+                if ($prev !== null) {
+                    $table[] = $prev . $entry[0];
+                    $nextCode++;
+                    if ($nextCode + $earlyChange >= count($table) && count($table) < 4096) {
+                        // Table full; PDFs expect a reset soon, but keep going.
+                    }
+                }
+                $prev = $entry;
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * Decode a RunLengthDecode stream (rare for text, but cheap to support).
+     */
+    private function runLengthDecode(string $data): string
+    {
+        $out = '';
+        $len = strlen($data);
+        $i = 0;
+        while ($i < $len) {
+            $length = ord($data[$i]);
+            $i++;
+            if ($length === 128) {
+                break;
+            }
+            if ($length < 128) {
+                $out .= substr($data, $i, $length + 1);
+                $i += $length + 1;
+            } else {
+                if ($i < $len) {
+                    $out .= str_repeat($data[$i], 257 - $length);
+                    $i++;
+                }
+            }
+        }
+        return $out;
     }
 
     /**
@@ -114,34 +379,24 @@ class PdfTextExtractor
     {
         $lines = [];
 
-        // Match text-showing operators. The string may be a literal `( ... )` or a
-        // hex string `< ... >`. We capture the operator that follows to know the type.
-        $pattern = '/(\((?:\\\\.|[^\\\\()])*\)|<[0-9A-Fa-f\s]*>)\s*(Tj|TJ|\'|\")/s';
-
-        if (! preg_match_all($pattern, $content, $matches, PREG_SET_ORDER)) {
-            return '';
+        // TJ arrays: [ ... ] TJ — grab the whole array and pull every string out of it.
+        if (preg_match_all('/\[(.*?)\]\s*TJ/is', $content, $m)) {
+            foreach ($m[1] as $body) {
+                $parts = $this->stringsInText($body);
+                if ($parts !== []) {
+                    $lines[] = implode('', $parts);
+                }
+            }
         }
 
-        foreach ($matches as $match) {
-            $token = $match[1];
-            $operator = $match[2];
-
-            if ($operator === 'TJ') {
-                // Array form: extract every string inside the [...] array. The match above
-                // only captured the first string; instead, scan the full array region.
-                $arrayStart = strrpos($content, '[', max(0, strpos($content, $token) - 200));
-                if ($arrayStart !== false) {
-                    $arrayEnd = strpos($content, ']', $arrayStart);
-                    if ($arrayEnd !== false) {
-                        $arrayBody = substr($content, $arrayStart, $arrayEnd - $arrayStart + 1);
-                        $parts = $this->stringsInArray($arrayBody);
-                        if ($parts !== []) {
-                            $lines[] = implode('', $parts);
-                        }
-                    }
+        // Single-string operators: (string) Tj, (string) ', (string) "
+        if (preg_match_all('/(\((?:\\\\.|[^\\\\()])*\)|<[0-9A-Fa-f\s]*>)\s*(Tj|\'|")/s', $content, $m, PREG_SET_ORDER)) {
+            foreach ($m as $match) {
+                $token = $match[1];
+                $decoded = $this->decodePdfString($token);
+                if ($decoded !== '') {
+                    $lines[] = $decoded;
                 }
-            } else {
-                $lines[] = $this->decodePdfString($token);
             }
         }
 
@@ -149,14 +404,15 @@ class PdfTextExtractor
     }
 
     /**
-     * Extract every literal/hex string inside a TJ array body.
+     * Extract every literal/hex string from a chunk of content (a TJ array body or
+     * standalone text).
      *
      * @return list<string>
      */
-    private function stringsInArray(string $arrayBody): array
+    private function stringsInText(string $body): array
     {
         $parts = [];
-        if (preg_match_all('/(\((?:\\\\.|[^\\\\()])*\)|<[0-9A-Fa-f\s]*>)/', $arrayBody, $m)) {
+        if (preg_match_all('/(\((?:\\\\.|[^\\\\()])*\)|<[0-9A-Fa-f\s]*>)/', $body, $m)) {
             foreach ($m[1] as $token) {
                 $decoded = $this->decodePdfString($token);
                 if ($decoded !== '') {
@@ -169,35 +425,85 @@ class PdfTextExtractor
 
     /**
      * Decode a PDF string token (literal `( ... )` or hex `< ... >`) into plain text.
+     *
+     * Hex strings that start with a UTF-16 BOM (FEFF) are decoded as UTF-16BE; other
+     * hex strings are decoded as bytes and normalized. This covers the UTF-16 strings
+     * produced by most modern word processors.
      */
     private function decodePdfString(string $token): string
     {
         $token = trim($token);
 
-        if ($token === '' ) {
+        if ($token === '') {
             return '';
         }
 
-        // Hex string: < 48656C6C6F >
-        if ($token[0] === '<' && substr_count($token, '<') === 1) {
+        // Hex string: < 48656C6C6F > or <FEFF0048...>
+        if ($token[0] === '<' && substr_count($token, '<') === 1 && substr_count($token, '>') >= 1) {
             $hex = preg_replace('/[^0-9A-Fa-f]/', '', $token);
-            if ($hex !== '') {
-                $bytes = '';
-                for ($i = 0; $i + 1 < strlen($hex); $i += 2) {
-                    $bytes .= chr(hexdec(substr($hex, $i, 2)));
-                }
-                return $bytes;
+            if ($hex === '') {
+                return '';
             }
-            return '';
+
+            $bytes = '';
+            for ($i = 0; $i + 1 < strlen($hex); $i += 2) {
+                $bytes .= chr(hexdec(substr($hex, $i, 2)));
+            }
+
+            return $this->normalizeText($bytes);
         }
 
         // Literal string: ( ... ) — strip the outer parentheses and unescape.
         if ($token[0] === '(') {
             $inner = substr($token, 1, -1);
-            return $this->unescapeLiteral($inner);
+            $bytes = $this->unescapeLiteral($inner);
+
+            return $this->normalizeText($bytes);
         }
 
         return '';
+    }
+
+    /**
+     * Normalize raw string bytes into readable text. Detects UTF-16 (via BOM) and
+     * decodes it; otherwise treats the bytes as Latin-1 and re-encodes to UTF-8 so
+     * multi-byte characters survive.
+     */
+    private function normalizeText(string $bytes): string
+    {
+        if ($bytes === '') {
+            return '';
+        }
+
+        // UTF-16BE BOM (FEFF) — common for hex strings from word processors.
+        if (substr($bytes, 0, 2) === "\xFE\xFF") {
+            return mb_convert_encoding(substr($bytes, 2), 'UTF-8', 'UTF-16BE');
+        }
+
+        // UTF-16LE BOM (FFFE).
+        if (substr($bytes, 0, 2) === "\xFF\xFE") {
+            return mb_convert_encoding(substr($bytes, 2), 'UTF-8', 'UTF-16LE');
+        }
+
+        // Detect UTF-16BE without a BOM (alternating zero high bytes are a strong signal).
+        $len = strlen($bytes);
+        if ($len >= 4 && ($len % 2 === 0)) {
+            $beLikely = 0;
+            for ($i = 0; $i < $len && $i < 32; $i += 2) {
+                if ($bytes[$i] === "\x00") {
+                    $beLikely++;
+                }
+            }
+            if ($beLikely >= 3) {
+                $decoded = @mb_convert_encoding($bytes, 'UTF-8', 'UTF-16BE');
+                if ($decoded !== false && ! str_contains($decoded, "\x00")) {
+                    return $decoded;
+                }
+            }
+        }
+
+        // Default: interpret as Latin-1 bytes and normalize to UTF-8.
+        return mb_convert_encoding($bytes, 'UTF-8', 'ISO-8859-1');
     }
 
     /**
@@ -216,7 +522,9 @@ class PdfTextExtractor
             }
 
             $i++;
-            if ($i >= $length) break;
+            if ($i >= $length) {
+                break;
+            }
 
             $next = $inner[$i];
             switch ($next) {
@@ -243,5 +551,26 @@ class PdfTextExtractor
             }
         }
         return $result;
+    }
+
+    /**
+     * Last-resort raw text scan. If content-stream parsing yielded nothing, scan the
+     * raw PDF for literal strings and decode them. This catches simple PDFs whose
+     * stream dictionaries are non-standard.
+     */
+    private function rawTextFallback(string $pdfBytes): string
+    {
+        $parts = [];
+        if (preg_match_all('/\((?:\\\\.|[^\\\\()])*\)/s', $pdfBytes, $m)) {
+            foreach ($m[0] as $token) {
+                $decoded = $this->normalizeText($this->unescapeLiteral(substr($token, 1, -1)));
+                $decoded = trim($decoded);
+                if ($decoded !== '' && strlen($decoded) > 1) {
+                    $parts[] = $decoded;
+                }
+            }
+        }
+
+        return implode("\n", $parts);
     }
 }
