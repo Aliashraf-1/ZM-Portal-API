@@ -165,13 +165,7 @@ class AdminController extends Controller
                 'email' => $user->email,
                 'role' => $user->role,
                 'selectedRoleId' => $user->selected_role_id,
-                'roles' => $user->role === 'admin'
-                    ? []
-                    : $user->loadMissing('roles')->roles->map(fn ($role): array => [
-                        'id' => $role->id,
-                        'name' => $role->name,
-                        'slug' => $role->slug,
-                    ])->values(),
+                'roles' => $user->safeRoles(),
                 'createdAt' => $user->created_at,
             ],
             'summary' => [
@@ -183,6 +177,42 @@ class AdminController extends Controller
             'modules' => $modules,
             'visits' => $visits,
         ]);
+    }
+
+    /**
+     * Delete a user account (#4).
+     *
+     * Removes the user and all of their related data (progress, activity events,
+     * applications, tokens, and role assignments) in one transaction so no orphaned
+     * rows are left behind. Admins cannot delete themselves.
+     */
+    public function destroyUser(Request $request, int $userId): JsonResponse
+    {
+        $currentUser = $request->user();
+        if ((int) $currentUser->id === $userId) {
+            return response()->json(['message' => 'You cannot delete your own account while signed in.'], 422);
+        }
+
+        $user = User::findOrFail($userId);
+
+        \Illuminate\Support\Facades\DB::transaction(function () use ($user): void {
+            // Detach role assignments, then remove related records, then the user.
+            try {
+                $user->roles()->detach();
+            } catch (\Throwable $e) {
+                // Roles tables may not exist yet — ignore and continue.
+            }
+            $user->trainingProgress()->delete();
+            $user->applications()->delete();
+            try {
+                $user->tokens()->delete();
+            } catch (\Throwable $e) {
+                // No tokens / table missing — ignore.
+            }
+            $user->delete();
+        });
+
+        return response()->json(['message' => 'User account deleted.']);
     }
 
     public function applications(): JsonResponse

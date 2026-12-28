@@ -50,4 +50,25 @@ class User extends Authenticatable
         return $this->belongsToMany(TrainingRole::class, 'training_role_user', 'user_id', 'role_id')
             ->withTimestamps();
     }
+
+    /**
+     * The roles serialized for API responses, loaded defensively. If the roles tables do not
+     * exist yet (migration not run, or ran against the wrong DB), this returns an empty list
+     * instead of throwing a 500 — so login and admin pages keep working until the tables exist.
+     */
+    public function safeRoles(): array
+    {
+        if ($this->role === 'admin') return [];
+
+        try {
+            return $this->loadMissing('roles')->roles
+                ->map(fn (TrainingRole $role): array => [
+                    'id' => $role->id,
+                    'name' => $role->name,
+                    'slug' => $role->slug,
+                ])->values()->all();
+        } catch (\Throwable $e) {
+            return [];
+        }
+    }
 }

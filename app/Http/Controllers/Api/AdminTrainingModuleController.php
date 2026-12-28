@@ -10,6 +10,8 @@ use App\Models\TrainingQuestion;
 use App\Models\TrainingResource;
 use App\Models\TrainingSubsection;
 use App\Models\TrainingTest;
+use App\Services\McqParser;
+use App\Services\PdfTextExtractor;
 use App\Services\TrainingMediaStorage;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
@@ -647,6 +649,64 @@ class AdminTrainingModuleController extends Controller
             'points' => 1,
             'sort_order' => $index + 1,
         ];
+    }
+
+    /**
+     * Import MCQs from a PDF document (#6 manual test creation).
+     *
+     * Accepts a PDF file upload, extracts its text, parses the multiple-choice questions,
+     * and returns them as ready-to-save question objects. The admin reviews the extracted
+     * questions and the correct answers (which default to the first option) in the UI, then
+     * saves them into a test. This never writes to the database — it only reads the uploaded
+     * file and returns parsed questions.
+     *
+     * Accepts: file (PDF), optional title/placement_type/resource_id/pass_percentage to
+     * pre-fill the test that will hold the imported questions.
+     */
+    public function importPdfQuestions(Request $request, int $moduleId): JsonResponse
+    {
+        $module = TrainingCourse::findOrFail($moduleId);
+
+        $file = $request->file('file');
+        if (! $file) {
+            return response()->json(['message' => 'Choose a PDF file to import.'], 422);
+        }
+        if (! $file->isValid() || $file->getError() !== UPLOAD_ERR_OK) {
+            return response()->json(['message' => 'The PDF file could not be uploaded. Try again.'], 422);
+        }
+        $extension = strtolower($file->getClientOriginalExtension());
+        if ($extension !== 'pdf' && $file->getMimeType() !== 'application/pdf') {
+            return response()->json(['message' => 'Only PDF documents can be imported.'], 422);
+        }
+
+        $pdfBytes = (string) file_get_contents($file->getPathname());
+        if ($pdfBytes === '') {
+            return response()->json(['message' => 'The PDF file is empty or could not be read.'], 422);
+        }
+
+        $extractor = new PdfTextExtractor();
+        $text = $extractor->extract($pdfBytes);
+        if (trim($text) === '') {
+            return response()->json([
+                'message' => 'No readable text was found in this PDF. If it is a scanned image, the text cannot be extracted without OCR.',
+            ], 422);
+        }
+
+        $parser = new McqParser();
+        $questions = $parser->parse($text);
+
+        if ($questions === []) {
+            return response()->json([
+                'message' => 'No multiple-choice questions were detected in this PDF. Check that the document uses a standard MCQ format (numbered questions with A/B/C/D options).',
+                'extractedText' => mb_substr($text, 0, 2000),
+            ], 422);
+        }
+
+        return response()->json([
+            'questions' => $questions,
+            'extractedText' => mb_substr($text, 0, 2000),
+            'count' => count($questions),
+        ]);
     }
 
     public function updateTest(Request $request, int $moduleId): JsonResponse

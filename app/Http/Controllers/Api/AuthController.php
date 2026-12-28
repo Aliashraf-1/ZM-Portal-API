@@ -63,12 +63,19 @@ class AuthController extends Controller
         ]);
 
         if (!empty($data['role_id'])) {
-            // The role must be assigned to this user (admins may pick any role).
-            $role = TrainingRole::findOrFail($data['role_id']);
-            if ($user->role !== 'admin' && ! $user->roles()->whereKey($role->id)->exists()) {
-                return response()->json(['message' => 'That role has not been assigned to you.'], 403);
+            try {
+                // The role must be assigned to this user (admins may pick any role).
+                $role = TrainingRole::findOrFail($data['role_id']);
+                if ($user->role !== 'admin' && ! $user->roles()->whereKey($role->id)->exists()) {
+                    return response()->json(['message' => 'That role has not been assigned to you.'], 403);
+                }
+                $user->selected_role_id = $role->id;
+            } catch (\Throwable $e) {
+                // Roles tables not available yet — return a clean error instead of a 500.
+                return response()->json([
+                    'message' => 'Role selection is not available right now. The roles tables may not be set up yet.',
+                ], 422);
             }
-            $user->selected_role_id = $role->id;
             $user->save();
         } else {
             $user->selected_role_id = null;
@@ -88,21 +95,13 @@ class AuthController extends Controller
     {
         // Admins have no role restriction; everyone else exposes their assigned roles + the
         // currently selected one so the UI can offer a role picker after login.
-        $roles = $user->role === 'admin'
-            ? collect()
-            : $user->loadMissing('roles')->roles->map(fn (TrainingRole $role): array => [
-                'id' => $role->id,
-                'name' => $role->name,
-                'slug' => $role->slug,
-            ]);
-
         return [
             'id' => $user->id,
             'name' => $user->name,
             'email' => $user->email,
             'role' => $user->role,
             'selectedRoleId' => $user->selected_role_id,
-            'roles' => $roles->values(),
+            'roles' => $user->safeRoles(),
             'created_at' => $user->created_at,
         ];
     }

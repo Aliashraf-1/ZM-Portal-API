@@ -39,6 +39,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::get('/dashboard', [AdminController::class, 'dashboard']);
         Route::get('/users', [AdminController::class, 'users']);
         Route::get('/users/{userId}', [AdminController::class, 'userDetail'])->whereNumber('userId');
+        Route::delete('/users/{userId}', [AdminController::class, 'destroyUser'])->whereNumber('userId');
         Route::post('/users/{userId}/roles', [RoleController::class, 'syncUserRoles'])->whereNumber('userId');
         Route::get('/applications', [AdminController::class, 'applications']);
 
@@ -76,6 +77,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::get('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'getTest'])->whereNumber('moduleId');
         Route::post('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'createTest'])->whereNumber('moduleId');
         Route::post('/training-modules/{moduleId}/test/generate', [AdminTrainingModuleController::class, 'generateTest'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/test/import-pdf', [AdminTrainingModuleController::class, 'importPdfQuestions'])->whereNumber('moduleId');
         Route::put('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'updateTest'])->whereNumber('moduleId');
         Route::delete('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'deleteTest'])->whereNumber('moduleId');
         Route::put('/training-tests/{testId}', [AdminTrainingModuleController::class, 'updateTestById'])->whereNumber('testId');
