@@ -29,6 +29,21 @@ class PdfTextExtractor
      */
     public function extract(string $pdfBytes): string
     {
+        try {
+            return $this->doExtract($pdfBytes);
+        } catch (\Throwable $e) {
+            // Never let extraction throw — the import feature must report a clean
+            // "no readable text" error instead of a 500.
+            return '';
+        }
+    }
+
+    /**
+     * Perform the actual extraction. Wrapped by extract() in a try/catch so any
+     * unexpected parsing failure degrades to an empty string rather than a 500.
+     */
+    private function doExtract(string $pdfBytes): string
+    {
         if ($pdfBytes === '' || strlen($pdfBytes) < 8) {
             return '';
         }
@@ -229,6 +244,9 @@ class PdfTextExtractor
             $data = substr($data, 0, $tilde);
         }
         $data = preg_replace('/\s+/', '', $data);
+        if ($data === null) {
+            return '';
+        }
 
         if ($data === '') {
             return '';
@@ -256,11 +274,14 @@ class PdfTextExtractor
             if (! $valid) {
                 continue;
             }
-            $value = (int) base_convert($group, 10, 85);
+            $value = @base_convert($group, 10, 85);
+            if ($value === false) {
+                continue;
+            }
             // Convert to 4 bytes, but count only the real (non-padding) chars.
             $bytes = '';
             for ($b = 0; $b < 4; $b++) {
-                $bytes .= chr(($value >> (24 - $b * 8)) & 0xFF);
+                $bytes .= chr(((int) $value >> (24 - $b * 8)) & 0xFF);
             }
             // Trim trailing bytes that came from padding 'u' characters.
             $real = strlen($chunk) - 1;
@@ -441,7 +462,7 @@ class PdfTextExtractor
         // Hex string: < 48656C6C6F > or <FEFF0048...>
         if ($token[0] === '<' && substr_count($token, '<') === 1 && substr_count($token, '>') >= 1) {
             $hex = preg_replace('/[^0-9A-Fa-f]/', '', $token);
-            if ($hex === '') {
+            if ($hex === null || $hex === '') {
                 return '';
             }
 
@@ -467,7 +488,8 @@ class PdfTextExtractor
     /**
      * Normalize raw string bytes into readable text. Detects UTF-16 (via BOM) and
      * decodes it; otherwise treats the bytes as Latin-1 and re-encodes to UTF-8 so
-     * multi-byte characters survive.
+     * multi-byte characters survive. Never returns false — falls back to a safe
+     * byte-wise conversion on any encoding error.
      */
     private function normalizeText(string $bytes): string
     {
@@ -477,12 +499,14 @@ class PdfTextExtractor
 
         // UTF-16BE BOM (FEFF) — common for hex strings from word processors.
         if (substr($bytes, 0, 2) === "\xFE\xFF") {
-            return mb_convert_encoding(substr($bytes, 2), 'UTF-8', 'UTF-16BE');
+            $decoded = @mb_convert_encoding(substr($bytes, 2), 'UTF-8', 'UTF-16BE');
+            return is_string($decoded) ? $decoded : $this->safeLatin1($bytes);
         }
 
         // UTF-16LE BOM (FFFE).
         if (substr($bytes, 0, 2) === "\xFF\xFE") {
-            return mb_convert_encoding(substr($bytes, 2), 'UTF-8', 'UTF-16LE');
+            $decoded = @mb_convert_encoding(substr($bytes, 2), 'UTF-8', 'UTF-16LE');
+            return is_string($decoded) ? $decoded : $this->safeLatin1($bytes);
         }
 
         // Detect UTF-16BE without a BOM (alternating zero high bytes are a strong signal).
@@ -496,14 +520,23 @@ class PdfTextExtractor
             }
             if ($beLikely >= 3) {
                 $decoded = @mb_convert_encoding($bytes, 'UTF-8', 'UTF-16BE');
-                if ($decoded !== false && ! str_contains($decoded, "\x00")) {
+                if (is_string($decoded) && ! str_contains($decoded, "\x00")) {
                     return $decoded;
                 }
             }
         }
 
         // Default: interpret as Latin-1 bytes and normalize to UTF-8.
-        return mb_convert_encoding($bytes, 'UTF-8', 'ISO-8859-1');
+        return $this->safeLatin1($bytes);
+    }
+
+    /**
+     * Safe Latin-1 → UTF-8 conversion that never returns false.
+     */
+    private function safeLatin1(string $bytes): string
+    {
+        $decoded = @mb_convert_encoding($bytes, 'UTF-8', 'ISO-8859-1');
+        return is_string($decoded) ? $decoded : $bytes;
     }
 
     /**

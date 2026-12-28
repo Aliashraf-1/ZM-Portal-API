@@ -499,6 +499,7 @@ class AdminTrainingModuleController extends Controller
         }
 
         $content = $this->moduleContentForGeneration($module);
+
         // Use the OpenAI-compatible API when an API key is configured. Otherwise fall back to a
         // free, offline local generator that builds questions straight from the module content —
         // so "Generate with AI" always works, with no API key or cost required.
@@ -663,26 +664,31 @@ class AdminTrainingModuleController extends Controller
     /**
      * Call an OpenAI-compatible chat completions endpoint and return the parsed questions,
      * or null on failure.
+     *
+     * Uses a plain chat-completions payload (no response_format) so any
+     * OpenAI-compatible endpoint works — OpenAI, OpenRouter, LM Studio, Ollama, etc.
+     * Many of these reject the json_object response_format, so we instead instruct the
+     * model to return JSON and parse it defensively, including extracting JSON from
+     * markdown code fences.
      */
     private function callOpenAi(string $prompt): ?array
     {
         $baseUrl = rtrim((string) config('services.openai.url', 'https://api.openai.com/v1'), '/');
         $model = (string) config('services.openai.model', 'gpt-4o-mini');
-        $key = config('services.openai.key');
+        $key = (string) config('services.openai.key', '');
 
         $payload = json_encode([
             'model' => $model,
             'messages' => [
-                ['role' => 'system', 'content' => 'You return strict JSON only.'],
+                ['role' => 'system', 'content' => 'You return strict JSON only. Output a single JSON object with a "questions" array. Do not wrap the JSON in markdown code fences.'],
                 ['role' => 'user', 'content' => $prompt],
             ],
             'temperature' => 0.4,
-            'response_format' => ['type' => 'json_object'],
         ]);
 
         $response = null;
         try {
-            $response = file_get_contents(
+            $response = @file_get_contents(
                 $baseUrl.'/chat/completions',
                 false,
                 stream_context_create([
@@ -691,6 +697,7 @@ class AdminTrainingModuleController extends Controller
                         'header' => "Content-Type: application/json\r\nAuthorization: Bearer ".$key."\r\n",
                         'content' => $payload,
                         'timeout' => 60,
+                        'ignore_errors' => true,
                     ],
                 ])
             );
@@ -698,13 +705,55 @@ class AdminTrainingModuleController extends Controller
             return null;
         }
 
-        if (! $response) return null;
+        if (! is_string($response) || trim($response) === '') return null;
+
         $decoded = json_decode($response, true);
-        $text = $decoded['choices'][0]['message']['content'] ?? '';
+        if (! is_array($decoded)) return null;
+
+        // Some APIs return error payloads on failure.
+        if (isset($decoded['error'])) {
+            return null;
+        }
+
+        $choices = $decoded['choices'] ?? [];
+        if (! is_array($choices) || $choices === []) return null;
+        $firstChoice = $choices[0] ?? [];
+        if (! is_array($firstChoice)) return null;
+        $message = $firstChoice['message'] ?? [];
+        if (! is_array($message)) return null;
+        $text = $message['content'] ?? '';
         if (! is_string($text) || trim($text) === '') return null;
 
-        $parsed = json_decode($text, true);
+        // Extract JSON from the response, stripping markdown code fences if present.
+        $parsed = $this->extractJsonFromText($text);
         return is_array($parsed) ? ($parsed['questions'] ?? []) : null;
+    }
+
+    /**
+     * Parse JSON from a model response, tolerating markdown code fences
+     * (```json ... ``` or ``` ... ```) and surrounding prose.
+     */
+    private function extractJsonFromText(string $text): ?array
+    {
+        $text = trim($text);
+
+        // Try direct JSON parse first.
+        $decoded = json_decode($text, true);
+        if (is_array($decoded)) return $decoded;
+
+        // Strip markdown code fences and retry.
+        if (preg_match('/```(?:json)?\s*(.*?)\s*```/is', $text, $m)) {
+            $decoded = json_decode(trim($m[1]), true);
+            if (is_array($decoded)) return $decoded;
+        }
+
+        // Extract the first {...} block and parse it.
+        if (preg_match('/\{.*\}/s', $text, $m)) {
+            $decoded = json_decode($m[0], true);
+            if (is_array($decoded)) return $decoded;
+        }
+
+        return null;
     }
 
     /**
