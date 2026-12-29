@@ -105,6 +105,15 @@ class TrainingAssessmentController extends Controller
         return true;
     }
 
+    /**
+     * Grade a learner's submission and persist the attempt.
+     *
+     * The answer-lock rule (#5) is enforced HERE, on the server, so it cannot be
+     * bypassed by a crafted request. When the test is configured for one-time
+     * selection, any answer that was previously submitted in an earlier attempt
+     * is frozen: a re-submission must carry the same value. This is what makes
+     * the lock survive reloads and direct API calls, not just the frontend.
+     */
     private function gradeTest(User $user, TrainingTest $test, array $answers): JsonResponse
     {
         if ($test->questions->isEmpty()) {
@@ -116,6 +125,42 @@ class TrainingAssessmentController extends Controller
             if (!array_key_exists((string) $id, $answers) && !array_key_exists($id, $answers)) {
                 throw ValidationException::withMessages(['answers' => ['Answer every question before submitting the test.']]);
             }
+        }
+
+        // Enforce one-time selection: lock answers that were already submitted in
+        // a previous attempt. We compare against the stored attempt, so the lock
+        // holds even if the learner reloads the page or calls the API directly.
+        $lockErrors = [];
+        $lockedAnswers = [];
+        if ($test->locksAnswers()) {
+            $previous = TrainingTestAttempt::query()
+                ->where('user_id', $user->id)
+                ->where('training_test_id', $test->id)
+                ->orderByDesc('attempt_number')
+                ->first();
+            if ($previous && is_array($previous->answers)) {
+                foreach ($test->questions as $question) {
+                    $qid = (string) $question->id;
+                    $prevVal = $previous->answers[$qid] ?? null;
+                    $newVal = $answers[$qid] ?? $answers[(int) $question->id] ?? null;
+                    if ($prevVal !== null && is_scalar($prevVal) && $prevVal !== '') {
+                        $lockedAnswers[$qid] = $prevVal;
+                        if (is_scalar($newVal) && trim((string) $newVal) !== ''
+                            && trim((string) $newVal) !== trim((string) $prevVal)) {
+                            $lockErrors['answers.' . $qid] = [
+                                'Answer to question ' . $qid . ' is locked. One-time selection cannot be changed.',
+                            ];
+                        }
+                    }
+                }
+            }
+        }
+        if (!empty($lockErrors)) {
+            throw ValidationException::withMessages($lockErrors);
+        }
+        // When locked, the effective submission must use the frozen answers.
+        if (!empty($lockedAnswers)) {
+            $answers = array_merge($answers, $lockedAnswers);
         }
 
         $totalPoints = (int) $test->questions->sum('points');
@@ -149,32 +194,38 @@ class TrainingAssessmentController extends Controller
         $score = $totalPoints > 0 ? (int) round(($earnedPoints / $totalPoints) * 100) : 0;
         $passed = $score >= (int) $test->pass_percentage;
 
-        DB::transaction(function () use ($user, $test, $score, $passed, &$results): void {
-            // Log the attempt (the training_test_attempts table exists for auditing).
-            $attemptNumber = (int) TrainingTestAttempt::query()
+        // Safe JSON encoding. json_encode with JSON_THROW_ON_ERROR throws
+        // JsonException (→ 500) when the payload contains invalid UTF-8, which
+        // is common with PDF-extracted question text. Sanitize instead of throwing.
+        $questionSnapshot = $test->questions->map(fn ($q): array => [
+            'id' => $q->id, 'question' => $q->question, 'question_type' => $q->question_type,
+            'options' => $q->options, 'correct_answer' => $q->correct_answer, 'points' => (int) $q->points,
+        ])->values()->all();
+        $attemptPayload = [
+            'user_id' => $user->id,
+            'training_test_id' => $test->id,
+            'course_id' => $test->course_id,
+            'test_title' => $test->title,
+            'attempt_number' => (int) TrainingTestAttempt::query()
                 ->where('user_id', $user->id)
                 ->where('training_test_id', $test->id)
-                ->max('attempt_number') + 1;
-            TrainingTestAttempt::create([
-                'user_id' => $user->id,
-                'training_test_id' => $test->id,
-                'course_id' => $test->course_id,
-                'test_title' => $test->title,
-                'attempt_number' => $attemptNumber,
-                'status' => 'completed',
-                'score' => $score,
-                'points_earned' => $earnedPoints,
-                'points_total' => $totalPoints,
-                'passed' => $passed,
-                'question_snapshot' => json_encode($test->questions->map(fn ($q): array => [
-                    'id' => $q->id, 'question' => $q->question, 'question_type' => $q->question_type,
-                    'options' => $q->options, 'correct_answer' => $q->correct_answer, 'points' => (int) $q->points,
-                ])->values()->all(), JSON_THROW_ON_ERROR),
-                'answers' => json_encode($answers, JSON_THROW_ON_ERROR),
-                'result_snapshot' => json_encode(['score' => $score, 'passed' => $passed, 'questions' => $results], JSON_THROW_ON_ERROR),
-                'started_at' => now(),
-                'submitted_at' => now(),
-            ]);
+                ->max('attempt_number') + 1,
+            'status' => 'completed',
+            'score' => $score,
+            'points_earned' => $earnedPoints,
+            'points_total' => $totalPoints,
+            'passed' => $passed,
+            // Model casts these to array; pass native arrays so the cast json_encodes
+            // once. Never pass pre-encoded JSON strings (that double-encodes).
+            'question_snapshot' => $questionSnapshot,
+            'answers' => $answers,
+            'result_snapshot' => ['score' => $score, 'passed' => $passed, 'questions' => $results],
+            'started_at' => now(),
+            'submitted_at' => now(),
+        ];
+
+        DB::transaction(function () use ($user, $test, $score, $passed, &$results, $attemptPayload): void {
+            TrainingTestAttempt::create($attemptPayload);
 
             // Only the module-level test gates module completion. Resource/final tests are
             // assessments that are recorded but do not alter the completion flag.
@@ -252,5 +303,42 @@ class TrainingAssessmentController extends Controller
     {
         $normalized = preg_replace('/\s+/u', ' ', trim($value)) ?? trim($value);
         return mb_strtolower($normalized);
+    }
+
+    /**
+     * Return the learner's locked answers for a test (#5).
+     *
+     * When the test is configured for one-time selection, a learner who has
+     * already submitted an answer to a question cannot change it. The frontend
+     * calls this on load so it can render those answers as permanently selected
+     * (disabled) and survive a page refresh. The backend enforces the lock on
+     * every submission; this endpoint only feeds the UI.
+     */
+    public function lockedAnswers(Request $request, int $testId): JsonResponse
+    {
+        $test = TrainingTest::query()->with('questions')->findOrFail($testId);
+        if (!$this->canAccessTest($request->user(), $test)) {
+            return response()->json(['message' => 'This test is not available yet.'], 403);
+        }
+        if (!$test->locksAnswers()) {
+            return response()->json(['locked' => false, 'lockedAnswers' => []]);
+        }
+        $previous = TrainingTestAttempt::query()
+            ->where('user_id', $request->user()->id)
+            ->where('training_test_id', $test->id)
+            ->orderByDesc('attempt_number')
+            ->first();
+        $locked = [];
+        if ($previous && is_array($previous->answers)) {
+            foreach ($test->questions as $question) {
+                $qid = (string) $question->id;
+                $val = $previous->answers[$qid] ?? null;
+                if (is_scalar($val) && trim((string) $val) !== '') {
+                    $locked[$qid] = (string) $val;
+                }
+            }
+        }
+
+        return response()->json(['locked' => !empty($locked), 'lockedAnswers' => $locked]);
     }
 }

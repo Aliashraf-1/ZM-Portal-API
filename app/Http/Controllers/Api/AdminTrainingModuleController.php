@@ -901,6 +901,7 @@ class AdminTrainingModuleController extends Controller
             'placement_type' => ['sometimes', 'in:module,final,resource'],
             'resource_id' => ['sometimes', 'nullable', 'integer', 'exists:training_resources,id'],
             'sort_order' => ['sometimes', 'integer', 'min:0', 'max:10000'],
+            'answer_lock_mode' => ['sometimes', 'in:lock,changeable'],
         ]);
     }
 

@@ -6,11 +6,20 @@ use Illuminate\Database\Eloquent\Model;
 
 class TrainingTest extends Model
 {
-    protected $fillable = ['course_id', 'placement_type', 'resource_id', 'title', 'description', 'pass_percentage', 'sort_order'];
+    protected $fillable = ['course_id', 'placement_type', 'resource_id', 'title', 'description', 'pass_percentage', 'sort_order', 'answer_lock_mode'];
 
     protected function casts(): array
     {
         return ['pass_percentage' => 'integer', 'sort_order' => 'integer'];
+    }
+
+    /**
+     * Whether a learner's selected answer becomes permanently locked after selection
+     * (one-time selection) or can be changed until submission (changeable selection).
+     */
+    public function locksAnswers(): bool
+    {
+        return $this->answer_lock_mode === 'lock';
     }
 
     public function course()

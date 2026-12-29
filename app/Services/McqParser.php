@@ -15,15 +15,21 @@ namespace App\Services;
  *  - "1. What is X? a. a  b. b  c. c  d. d"
  *  - True/False: "1. Statement. True / False" or "1. Statement (True/False)"
  *
- * The correct answer is not recoverable from the text, so each question's correct answer
- * defaults to the first option; the admin reviews and sets the correct answer in the UI.
+ * Answer keys are recovered from common formats and mapped to the right question:
+ *  - Inline: "Answer: A", "Ans: B", "Correct: C", "Correct Answer: D" on its own
+ *    line or appended to the question.
+ *  - A trailing key block: "1. A", "2) B", "3 C", "4) D" or "1 A 2 B 3 C 4 D".
+ *
+ * When the correct answer cannot be determined it is left EMPTY and the question is
+ * flagged `answer_determined: false` so the admin is required to set it. The parser
+ * never guesses — guessing would let a wrong answer be graded as correct.
  */
 class McqParser
 {
     /**
      * Parse the given text into a list of questions.
      *
-     * @return list<array{question: string, question_type: string, options: list<string>, correct_answer: string}>
+     * @return list<array{question: string, question_type: string, options: list<string>, correct_answer: string, answer_determined: bool}>
      */
     public function parse(string $text): array
     {
@@ -34,11 +40,19 @@ class McqParser
 
         $questions = [];
         $current = null;
-        $optionMap = ['a' => 'A', 'b' => 'B', 'c' => 'C', 'd' => 'D', 'e' => 'E', 'f' => 'F'];
 
-        // A line is a "new question" if it starts with a number/letter marker and looks like
-        // a question (ends with ? or contains a question marker), OR it carries option markers.
+        // Pass 1: collect questions, capturing inline answer keys as we go.
         foreach ($lines as $line) {
+            // Inline answer key line: "Answer: A", "Ans: B", "Correct: C".
+            $inlineKey = $this->extractInlineAnswerKey($line);
+            if ($inlineKey !== null && $current !== null) {
+                $current['correct_answer'] = $inlineKey;
+                $current['answer_determined'] = true;
+                // An inline key typically follows the options; treat the line as
+                // consumed so it isn't mistaken for a new question.
+                continue;
+            }
+
             // Detect an option line: "A) text", "(a) text", "a. text", "A. text", "A - text".
             $optionMatch = $this->matchOption($line);
             if ($optionMatch !== null && $current !== null) {
@@ -51,6 +65,7 @@ class McqParser
                 $current['question_type'] = 'true_false';
                 $current['options'] = ['True', 'False'];
                 $current['correct_answer'] = $this->trueFalseAnswer($line);
+                $current['answer_determined'] = true;
                 $questions[] = $current;
                 $current = null;
                 continue;
@@ -68,6 +83,7 @@ class McqParser
                     'question_type' => 'multiple_choice',
                     'options' => [],
                     'correct_answer' => '',
+                    'answer_determined' => false,
                 ];
                 continue;
             }
@@ -83,7 +99,11 @@ class McqParser
             $questions[] = $current;
         }
 
-        // Normalise: ensure every question has at least 2 options; default the answer.
+        // Pass 2: recover answers from a trailing answer-key block ("1. A", "2) B", …).
+        $this->applyAnswerKeyBlock($lines, $questions);
+
+        // Normalise: ensure every question has at least 2 options; leave
+        // undetermined answers empty rather than guessing.
         $normalized = [];
         foreach ($questions as $question) {
             $options = array_values(array_filter(
@@ -93,12 +113,19 @@ class McqParser
 
             if ($question['question_type'] === 'true_false') {
                 $options = ['True', 'False'];
-                $answer = $question['correct_answer'] !== '' ? $question['correct_answer'] : 'True';
+                $answer = $question['correct_answer'] !== '' ? $question['correct_answer'] : '';
             } else {
                 if (count($options) < 2) {
                     $options = ['Option A', 'Option B'];
                 }
-                $answer = $question['correct_answer'] !== '' ? $question['correct_answer'] : $options[0];
+                $answer = $question['correct_answer'] !== '' ? $question['correct_answer'] : '';
+                if ($answer !== '' && preg_match('/^[A-F]$/i', $answer)) {
+                    $optionIndex = ord(strtoupper($answer)) - ord('A');
+                    $answer = $options[$optionIndex] ?? '';
+                }
+                if ($answer !== '' && ! in_array($answer, $options, true)) {
+                    $answer = '';
+                }
             }
 
             $normalized[] = [
@@ -106,10 +133,75 @@ class McqParser
                 'question_type' => $question['question_type'],
                 'options' => $options,
                 'correct_answer' => $answer,
+                'answer_determined' => $question['answer_determined'] && $answer !== '',
             ];
         }
 
         return $normalized;
+    }
+
+    /**
+
+     * Detect an inline answer key on a line, e.g. "Answer: A", "Ans: B",
+     * "Correct: C", "Correct Answer: D". Returns the uppercase letter or null.
+     */
+    private function extractInlineAnswerKey(string $line): ?string
+    {
+        if (! preg_match('/^(?:correct\s+answer|correct|answer|ans)\s*[:.]?\s*\(?\s*([a-f])\s*\)?\s*$/i', trim($line), $m)) {
+            return null;
+        }
+        $letter = strtoupper($m[1]);
+        // Only valid as an answer if the question has options that include this letter.
+        // We can't check options here, but a lone "Answer: X" line is a strong signal.
+        return $letter;
+    }
+
+    /**
+     * Recover answers from a trailing answer-key block. Looks for lines like
+     * "1. A", "2) B", "3 C", "4) D" and maps them to the question at that index.
+     * Also handles a single-line key: "1 A 2 B 3 C 4 D".
+     */
+    private function applyAnswerKeyBlock(array $lines, array &$questions): void
+    {
+        if ($questions === []) {
+            return;
+        }
+        $keyByNumber = [];
+
+        foreach ($lines as $line) {
+            // "1. A" / "1) A" / "1 A" / "1: A"
+            if (preg_match('/^(\d{1,3})\s*[.):]?\s*\(?\s*([a-f])\s*\)?\s*$/i', trim($line), $m)) {
+                $num = (int) $m[1];
+                $keyByNumber[$num] = strtoupper($m[2]);
+                continue;
+            }
+            // "1 A 2 B 3 C 4 D" on one line — split into pairs.
+            if (preg_match('/^\s*\d{1,3}\s+[a-f]\s+\d{1,3}\s+[a-f]/i', trim($line), $m)) {
+                preg_match_all('/(\d{1,3})\s+([a-f])/i', trim($line), $pairs, PREG_SET_ORDER);
+                foreach ($pairs as $pair) {
+                    $keyByNumber[(int) $pair[1]] = strtoupper($pair[2]);
+                }
+            }
+        }
+
+        if (empty($keyByNumber)) {
+            return;
+        }
+
+        foreach ($questions as $index => $question) {
+            if ($question['answer_determined'] && $question['correct_answer'] !== '') {
+                continue; // inline key already set
+            }
+            $qnum = $index + 1;
+            if (isset($keyByNumber[$qnum])) {
+                $letter = $keyByNumber[$qnum];
+                $optionIndex = ord($letter) - ord('A');
+                if (isset($question['options'][$optionIndex])) {
+                    $questions[$index]['correct_answer'] = $question['options'][$optionIndex];
+                    $questions[$index]['answer_determined'] = true;
+                }
+            }
+        }
     }
 
     /**
