@@ -2,12 +2,18 @@
   "name": "zameen-dost/portal-api",
   "type": "project",
   "description": "Laravel API backend for the Zameen Dost training portal",
-  "keywords": ["laravel", "api", "real-estate", "training"],
+  "keywords": [
+    "laravel",
+    "api",
+    "real-estate",
+    "training"
+  ],
   "license": "MIT",
   "require": {
     "php": "^8.2",
- "laravel/framework": "^12.0",
-    "laravel/sanctum": "^4.0"
+    "laravel/framework": "^12.0",
+    "laravel/sanctum": "^4.0",
+    "smalot/pdfparser": "^2.12"
   },
   "require-dev": {
     "fakerphp/faker": "^1.23",
@@ -40,18 +46,22 @@
       "@php artisan key:generate --ansi"
     ],
     "setup": [
-      "@php artisan key:generate --ansi",
-      "@php artisan migrate --seed --ansi",
-      "@php artisan storage:link --ansi"
-    ]
+      "@php artisan package:discover --ansi",
+      "@php artisan storage:link --ansi",
+      "@php artisan portal:health"
+    ],
+    "test": "@php vendor/bin/phpunit"
   },
   "config": {
     "optimize-autoloader": true,
     "preferred-install": "dist",
     "sort-packages": true,
-    "platform-check": false,
+    "platform-check": true,
     "allow-plugins": {
       "php-http/discovery": true
+    },
+    "platform": {
+      "php": "8.2.0"
     }
   },
   "minimum-stability": "stable",

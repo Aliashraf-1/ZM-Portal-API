@@ -16,7 +16,6 @@ use Psr\Log\LoggerInterface;
 use Symfony\Component\EventDispatcher\EventDispatcher;
 use Symfony\Component\EventDispatcher\EventDispatcherInterface;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
-use Symfony\Component\EventDispatcher\ScopedEventDispatcher;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\RequestStack;
 use Symfony\Component\Stopwatch\Stopwatch;
@@ -35,6 +34,7 @@ class TraceableEventDispatcher implements EventDispatcherInterface, ResetInterfa
      * @var \SplObjectStorage<WrappedListener, array{string, int}>|null
      */
     private ?\SplObjectStorage $callStack = null;
+    private array $wrappedListeners = [];
     private array $orphanedEvents = [];
     private array $dispatchDepth = [];
     private array $calledListenerInfos = [];
@@ -62,6 +62,16 @@ class TraceableEventDispatcher implements EventDispatcherInterface, ResetInterfa
 
     public function removeListener(string $eventName, callable|array $listener): void
     {
+        if (isset($this->wrappedListeners[$eventName])) {
+            foreach ($this->wrappedListeners[$eventName] as $index => $wrappedListener) {
+                if ($wrappedListener->getWrappedListener() === $listener || ($listener instanceof \Closure && $wrappedListener->getWrappedListener() == $listener)) {
+                    $listener = $wrappedListener;
+                    unset($this->wrappedListeners[$eventName][$index]);
+                    break;
+                }
+            }
+        }
+
         $this->dispatcher->removeListener($eventName, $listener);
     }
 
@@ -77,6 +87,16 @@ class TraceableEventDispatcher implements EventDispatcherInterface, ResetInterfa
 
     public function getListenerPriority(string $eventName, callable|array $listener): ?int
     {
+        // we might have wrapped listeners for the event (if called while dispatching)
+        // in that case get the priority by wrapper
+        if (isset($this->wrappedListeners[$eventName])) {
+            foreach ($this->wrappedListeners[$eventName] as $wrappedListener) {
+                if ($wrappedListener->getWrappedListener() === $listener || ($listener instanceof \Closure && $wrappedListener->getWrappedListener() == $listener)) {
+                    return $this->dispatcher->getListenerPriority($eventName, $wrappedListener);
+                }
+            }
+        }
+
         return $this->dispatcher->getListenerPriority($eventName, $listener);
     }
 
@@ -100,21 +120,13 @@ class TraceableEventDispatcher implements EventDispatcherInterface, ResetInterfa
             $this->logger->debug(\sprintf('The "%s" event is already stopped. No listeners have been called.', $eventName));
         }
 
-        $listeners = $this->preProcess($eventName);
+        $this->preProcess($eventName);
         try {
             $this->beforeDispatch($eventName, $event);
             try {
                 $e = $this->stopwatch->start($eventName, 'section');
                 try {
-                    $stoppable = $event instanceof StoppableEventInterface;
-
-                    foreach ($listeners as $listener) {
-                        if ($stoppable && $event->isPropagationStopped()) {
-                            break;
-                        }
-
-                        $listener($event, $eventName, $this);
-                    }
+                    $this->dispatcher->dispatch($event, $eventName);
                 } finally {
                     if ($e->isStarted()) {
                         $e->stop();
@@ -125,7 +137,7 @@ class TraceableEventDispatcher implements EventDispatcherInterface, ResetInterfa
             }
         } finally {
             $this->currentRequestHash = $currentRequestHash;
-            $this->postProcess($eventName, $listeners);
+            $this->postProcess($eventName);
         }
 
         return $event;
@@ -159,7 +171,7 @@ class TraceableEventDispatcher implements EventDispatcherInterface, ResetInterfa
     public function getNotCalledListeners(?Request $request = null): array
     {
         try {
-            $allListeners = $this->dispatcher instanceof EventDispatcher && !$this->dispatcher instanceof ScopedEventDispatcher ? $this->getListenersWithPriority() : $this->getListenersWithoutPriority();
+            $allListeners = $this->dispatcher instanceof EventDispatcher ? $this->getListenersWithPriority() : $this->getListenersWithoutPriority();
         } catch (\Exception $e) {
             $this->logger?->info('An exception was thrown while getting the uncalled listeners.', ['exception' => $e]);
 
@@ -212,6 +224,7 @@ class TraceableEventDispatcher implements EventDispatcherInterface, ResetInterfa
     public function reset(): void
     {
         $this->callStack = null;
+        $this->wrappedListeners = [];
         $this->orphanedEvents = [];
         $this->currentRequestHash = 0;
         $this->dispatchDepth = [];
@@ -244,34 +257,27 @@ class TraceableEventDispatcher implements EventDispatcherInterface, ResetInterfa
     {
     }
 
-    /**
-     * @return list<WrappedListener>
-     */
-    private function preProcess(string $eventName): array
+    private function preProcess(string $eventName): void
     {
         $this->dispatchDepth[$eventName] = ($this->dispatchDepth[$eventName] ?? 0) + 1;
 
         if (!$this->dispatcher->hasListeners($eventName)) {
             $this->orphanedEvents[$this->currentRequestHash][] = $eventName;
 
-            return [];
+            return;
         }
-
-        $listeners = [];
 
         foreach ($this->dispatcher->getListeners($eventName) as $listener) {
+            $priority = $this->getListenerPriority($eventName, $listener) ?? 0;
             $wrappedListener = new WrappedListener($listener instanceof WrappedListener ? $listener->getWrappedListener() : $listener, null, $this->stopwatch, $this);
-            $listeners[] = $wrappedListener;
+            $this->wrappedListeners[$eventName][] = $wrappedListener;
+            $this->dispatcher->removeListener($eventName, $listener);
+            $this->dispatcher->addListener($eventName, $wrappedListener, $priority);
             $this->callStack[$wrappedListener] = [$eventName, $this->currentRequestHash];
         }
-
-        return $listeners;
     }
 
-    /**
-     * @param list<WrappedListener> $listeners
-     */
-    private function postProcess(string $eventName, array $listeners): void
+    private function postProcess(string $eventName): void
     {
         if (null === $this->callStack) {
             return;
@@ -279,8 +285,17 @@ class TraceableEventDispatcher implements EventDispatcherInterface, ResetInterfa
 
         $this->dispatchDepth[$eventName] = ($this->dispatchDepth[$eventName] ?? 1) - 1;
 
+        unset($this->wrappedListeners[$eventName]);
         $skipped = false;
-        foreach ($listeners as $listener) {
+        foreach ($this->dispatcher->getListeners($eventName) as $listener) {
+            if (!$listener instanceof WrappedListener) { // #12845: a new listener was added during dispatch.
+                continue;
+            }
+            // Unwrap listener
+            $priority = $this->getListenerPriority($eventName, $listener);
+            $this->dispatcher->removeListener($eventName, $listener);
+            $this->dispatcher->addListener($eventName, $listener->getWrappedListener(), $priority);
+
             if (null !== $this->logger) {
                 $context = ['event' => $eventName, 'listener' => $listener->getPretty()];
             }

@@ -7,12 +7,17 @@ use App\Models\PortalApplication;
 use App\Models\TrainingActivityEvent;
 use App\Models\TrainingCourse;
 use App\Models\TrainingProgress;
+use App\Models\TrainingTestAttempt;
 use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class AdminController extends Controller
 {
+    public function __construct(private readonly TrainingController $trainingController)
+    {
+    }
+
     public function dashboard(): JsonResponse
     {
         return response()->json([
@@ -52,7 +57,7 @@ class AdminController extends Controller
     {
         $courseIds = $user->trainingProgress()->pluck('course_id')->unique()->all();
         if (!$courseIds) return 0;
-        $courses = TrainingCourse::whereIn('id', $courseIds)->get();
+        $courses = TrainingCourse::whereIn('id', $courseIds)->where('is_active', true)->with('trainingTest')->get();
         $completed = 0;
         foreach ($courses as $course) {
             $seconds = (int) $user->trainingProgress()->where('course_id', $course->id)->sum('seconds_spent');
@@ -60,8 +65,7 @@ class AdminController extends Controller
                 ->where('course_id', $course->id)
                 ->where('scope_key', 'course')
                 ->value('test_passed');
-            if ($seconds >= (int) $course->estimated_minutes * 60
-                && ($course->trainingTest === null || $testPassed)) {
+            if ($this->trainingController->isCourseCompleted($course, $seconds, $testPassed)) {
                 $completed++;
             }
         }
@@ -93,7 +97,7 @@ class AdminController extends Controller
             $courseRow = $rows->firstWhere('scope_key', 'course');
             $testPassed = (bool) ($courseRow?->test_passed ?? false);
             $timeComplete = $courseSeconds >= (int) $course->estimated_minutes * 60;
-            $completed = $timeComplete && ($course->trainingTest === null || $testPassed);
+            $completed = $this->trainingController->isCourseCompleted($course, $courseSeconds, $testPassed);
             if ($completed) $completedCount++;
 
             // Per-resource (document) time.
@@ -125,7 +129,7 @@ class AdminController extends Controller
                 'estimatedMinutes' => (int) $course->estimated_minutes,
                 'seconds' => $courseSeconds,
                 'timeCompleted' => $timeComplete,
-                'testRequired' => $course->trainingTest !== null,
+                'testRequired' => $course->trainingTest?->isPublished() ?? false,
                 'testPassed' => $testPassed,
                 'testScore' => $courseRow?->test_score,
                 'completed' => $completed,
@@ -158,6 +162,30 @@ class AdminController extends Controller
             ];
         }
 
+        $attemptsQuery = TrainingTestAttempt::query()->where('user_id', $user->id);
+        $attemptsTotal = (clone $attemptsQuery)->count();
+        $testAttempts = $attemptsQuery->with(['course:id,title', 'test:id,placement_type'])
+            ->orderByDesc('submitted_at')->orderByDesc('id')->limit(50)->get()
+            ->map(function (TrainingTestAttempt $attempt): array {
+                $result = $attempt->result_snapshot ?? [];
+                return [
+                    'id' => $attempt->id,
+                    'testId' => $attempt->training_test_id,
+                    'title' => $attempt->test_title,
+                    'courseTitle' => $attempt->course?->title,
+                    'placementType' => $attempt->test?->placement_type,
+                    'attemptNumber' => $attempt->attempt_number,
+                    'score' => is_numeric($result['score'] ?? null) ? (float) $result['score'] : $attempt->score,
+                    'pointsEarned' => $attempt->points_earned,
+                    'pointsTotal' => $attempt->points_total,
+                    'passed' => $attempt->passed,
+                    'status' => $attempt->status,
+                    'submittedAt' => $attempt->submitted_at,
+                    // Review the stored result, never today's edited question bank.
+                    'questions' => is_array($result['questions'] ?? null) ? array_values($result['questions']) : [],
+                ];
+            });
+
         return response()->json([
             'user' => [
                 'id' => $user->id,
@@ -176,6 +204,8 @@ class AdminController extends Controller
             ],
             'modules' => $modules,
             'visits' => $visits,
+            'testAttempts' => $testAttempts,
+            'testAttemptsTotal' => $attemptsTotal,
         ]);
     }
 

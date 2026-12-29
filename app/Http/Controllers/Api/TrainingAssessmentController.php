@@ -5,9 +5,11 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\TrainingCourse;
 use App\Models\TrainingProgress;
+use App\Models\TrainingQuestion;
 use App\Models\TrainingTest;
 use App\Models\TrainingTestAttempt;
 use App\Models\User;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -19,246 +21,160 @@ class TrainingAssessmentController extends Controller
     {
     }
 
-    /**
-     * Module-level test for a course (backward compatible with the deployed client).
-     */
     public function show(Request $request, string $slug): JsonResponse
     {
-        $course = TrainingCourse::query()->where('slug', $slug)->where('is_active', true)->with('trainingTest.questions')->firstOrFail();
-        if (!$this->trainingController->isUnlocked($request->user(), $course)) {
-            return response()->json(['message' => 'This training is locked.'], 403);
-        }
-        if (!$course->trainingTest) return response()->json(['message' => 'This module does not have a test.'], 404);
-        return response()->json(['test' => $this->learnerTest($course->trainingTest)]);
+        $test = $this->moduleTest($slug);
+        $this->requireAccess($request->user(), $test);
+
+        return $this->json(['test' => $this->learnerTest($request->user(), $test)]);
     }
 
-    /**
-     * A single test by ID (used for resource-placed and final tests).
-     */
     public function showById(Request $request, int $testId): JsonResponse
     {
-        $test = TrainingTest::query()->with('questions')->findOrFail($testId);
-        if (!$this->canAccessTest($request->user(), $test)) {
-            return response()->json(['message' => 'This test is not available yet.'], 403);
-        }
-        return response()->json(['test' => $this->learnerTest($test)]);
+        $test = TrainingTest::with('questions')->findOrFail($testId);
+        $this->requireAccess($request->user(), $test);
+
+        return $this->json(['test' => $this->learnerTest($request->user(), $test)]);
     }
 
     public function submit(Request $request, string $slug): JsonResponse
     {
-        $data = $request->validate(['answers' => ['required', 'array', 'min:1']]);
-        $course = TrainingCourse::query()->where('slug', $slug)->where('is_active', true)->with('trainingTest.questions')->firstOrFail();
-        if (!$this->trainingController->isUnlocked($request->user(), $course)) {
-            return response()->json(['message' => 'This training is locked.'], 403);
-        }
-        $test = $course->trainingTest;
-        if (!$test) return response()->json(['message' => 'This module does not have a test.'], 404);
-        return $this->gradeTest($request->user(), $test, $data['answers']);
+        $test = $this->moduleTest($slug);
+        $this->requireAccess($request->user(), $test);
+
+        return $this->gradeTest($request->user(), $test, $this->validatedAnswers($request));
     }
 
-    /**
-     * Submit any test by ID (resource-placed or final capstone).
-     */
     public function submitById(Request $request, int $testId): JsonResponse
     {
-        $data = $request->validate(['answers' => ['required', 'array', 'min:1']]);
-        $test = TrainingTest::query()->with('questions')->findOrFail($testId);
-        if (!$this->canAccessTest($request->user(), $test)) {
-            return response()->json(['message' => 'This test is not available yet.'], 403);
-        }
-        return $this->gradeTest($request->user(), $test, $data['answers']);
+        $test = TrainingTest::with('questions')->findOrFail($testId);
+        $this->requireAccess($request->user(), $test);
+
+        return $this->gradeTest($request->user(), $test, $this->validatedAnswers($request));
     }
 
-    /**
-     * Access rules for non-module tests:
-     *  - resource-placed: the learner must have the parent course unlocked and the resource unlocked.
-     *  - final: the learner must have completed every active module in the sequence.
-     * Admins always pass.
-     */
-    private function canAccessTest(User $user, TrainingTest $test): bool
+    private function moduleTest(string $slug): TrainingTest
     {
-        if ($user->role === 'admin') return true;
-        $course = $test->course;
-        if (!$course || !$course->is_active) return false;
-        if (!$this->trainingController->isUnlocked($user, $course)) return false;
-
-        if ($test->isResourcePlaced() && $test->resource_id) {
-            // Per-section gating: the resource-placed test opens only once the previous
-            // resource in the same group (section or module-level) has been completed.
-            return $this->trainingController->isResourceUnlocked($user, $test->resource);
+        $course = TrainingCourse::query()->where('slug', $slug)->where('is_active', true)
+            ->with('trainingTest.questions')->firstOrFail();
+        if (!$course->trainingTest) {
+            throw new HttpResponseException($this->json(['message' => 'This module does not have a test.'], 404));
         }
 
-        if ($test->isFinal()) {
-            // All active modules must be completed in sequence.
-            $courses = TrainingCourse::query()->where('is_active', true)->orderBy('sort_order')->orderBy('id')->get();
-            foreach ($courses as $courseItem) {
-                $seconds = $this->trainingController->courseSeconds($user, $courseItem);
-                $testPassed = (bool) TrainingProgress::query()
-                    ->where('user_id', $user->id)->where('course_id', $courseItem->id)
-                    ->where('scope_key', 'course')->value('test_passed');
-                if (!$this->trainingController->isCourseCompleted($courseItem, $seconds, $testPassed)) {
-                    return false;
-                }
-            }
-        }
+        return $course->trainingTest;
+    }
 
-        return true;
+    private function requireAccess(User $user, TrainingTest $test): void
+    {
+        if (!$this->trainingController->canAccessTest($user, $test)) {
+            throw new HttpResponseException($this->json(['message' => 'This test is not available yet for your account.'], 403));
+        }
+    }
+
+    private function validatedAnswers(Request $request): array
+    {
+        $data = $request->validate([
+            'answers' => ['required', 'array', 'min:1'],
+            'answers.*' => ['required', 'string', 'max:4000'],
+        ]);
+
+        return $data['answers'];
     }
 
     /**
-     * Grade a learner's submission and persist the attempt.
-     *
-     * The answer-lock rule (#5) is enforced HERE, on the server, so it cannot be
-     * bypassed by a crafted request. When the test is configured for one-time
-     * selection, any answer that was previously submitted in an earlier attempt
-     * is frozen: a re-submission must carry the same value. This is what makes
-     * the lock survive reloads and direct API calls, not just the frontend.
+     * Keep numbering, answer locks and attempt limits in one transaction. Locking the user's
+     * existing row also serializes the first attempt, when there is no attempt row to lock yet.
+     * No past attempts, answers, questions or grades are changed here.
      */
     private function gradeTest(User $user, TrainingTest $test, array $answers): JsonResponse
     {
-        if ($test->questions->isEmpty()) {
-            return response()->json(['message' => 'This test has no questions yet. Contact an administrator.'], 409);
-        }
-
-        $questionIds = $test->questions->modelKeys();
-        foreach ($questionIds as $id) {
-            if (!array_key_exists((string) $id, $answers) && !array_key_exists($id, $answers)) {
-                throw ValidationException::withMessages(['answers' => ['Answer every question before submitting the test.']]);
+        $result = DB::transaction(function () use ($user, $test, $answers): array {
+            $user = User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+            $test = TrainingTest::query()->whereKey($test->id)->lockForUpdate()
+                ->with(['questions', 'course'])->firstOrFail();
+            $this->trainingController->resetAccessCache();
+            $this->requireAccess($user, $test);
+            if ($message = $test->configurationError()) {
+                throw new HttpResponseException($this->json(['message' => $message], 409));
             }
-        }
 
-        // Enforce one-time selection: lock answers that were already submitted in
-        // a previous attempt. We compare against the stored attempt, so the lock
-        // holds even if the learner reloads the page or calls the API directly.
-        $lockErrors = [];
-        $lockedAnswers = [];
-        if ($test->locksAnswers()) {
-            $previous = TrainingTestAttempt::query()
-                ->where('user_id', $user->id)
-                ->where('training_test_id', $test->id)
-                ->orderByDesc('attempt_number')
-                ->first();
-            if ($previous && is_array($previous->answers)) {
-                foreach ($test->questions as $question) {
-                    $qid = (string) $question->id;
-                    $prevVal = $previous->answers[$qid] ?? null;
-                    $newVal = $answers[$qid] ?? $answers[(int) $question->id] ?? null;
-                    if ($prevVal !== null && is_scalar($prevVal) && $prevVal !== '') {
-                        $lockedAnswers[$qid] = $prevVal;
-                        if (is_scalar($newVal) && trim((string) $newVal) !== ''
-                            && trim((string) $newVal) !== trim((string) $prevVal)) {
-                            $lockErrors['answers.' . $qid] = [
-                                'Answer to question ' . $qid . ' is locked. One-time selection cannot be changed.',
-                            ];
-                        }
+            $attemptsUsed = $this->completedAttempts($user, $test)->count();
+            if ($test->attemptLimit() !== null && $attemptsUsed >= $test->attemptLimit()) {
+                throw new HttpResponseException($this->json(['message' => 'You have used all the attempts allowed for this test.'], 409));
+            }
+            $number = (int) TrainingTestAttempt::query()->where('user_id', $user->id)
+                ->where('training_test_id', $test->id)->max('attempt_number') + 1;
+            if ($number > 65535) {
+                throw new HttpResponseException($this->json(['message' => 'The attempt limit for this test has been reached. Contact an administrator.'], 409));
+            }
+
+            $questionIds = $test->questions->modelKeys();
+            $unknownIds = array_diff(array_map('strval', array_keys($answers)), array_map('strval', $questionIds));
+            if ($unknownIds) {
+                throw ValidationException::withMessages(['answers' => ['The questions have changed. Reload this test before submitting.']]);
+            }
+
+            $frozen = $this->frozenAnswers($user, $test);
+            $effective = [];
+            $results = [];
+            $earnedPoints = 0;
+            $totalPoints = (int) $test->questions->sum('points');
+
+            foreach ($test->questions as $question) {
+                $qid = (string) $question->id;
+                $submitted = isset($answers[$qid]) ? trim($answers[$qid]) : '';
+                if (array_key_exists($qid, $frozen)) {
+                    if ($submitted !== '' && $question->normalizeAnswer($submitted) !== $question->normalizeAnswer($frozen[$qid])) {
+                        throw ValidationException::withMessages([
+                            'answers.'.$qid => ['This answer was locked after your first submitted attempt and cannot be changed.'],
+                        ]);
                     }
+                    // Direct assignment preserves numeric question IDs. array_merge renumbers them.
+                    $submitted = trim($frozen[$qid]);
                 }
+                if ($submitted === '') {
+                    throw ValidationException::withMessages(['answers.'.$qid => ['Answer every question before submitting the test.']]);
+                }
+                if ($question->question_type !== 'short_answer') {
+                    $choice = $question->canonicalChoice($submitted);
+                    if ($choice === null) {
+                        throw ValidationException::withMessages(['answers.'.$qid => ['Choose one of the available answers for this question.']]);
+                    }
+                    $submitted = $choice;
+                }
+                $effective[$qid] = $submitted;
+                $correctAnswer = $question->question_type === 'short_answer'
+                    ? trim($question->correct_answer)
+                    : $question->canonicalChoice($question->correct_answer);
+                $correct = $question->normalizeAnswer($submitted) === $question->normalizeAnswer($correctAnswer);
+                if ($correct) $earnedPoints += (int) $question->points;
+                $results[] = [
+                    'id' => $question->id,
+                    'question' => $question->question,
+                    'questionType' => $question->question_type,
+                    'answer' => $submitted,
+                    'correctAnswer' => $correctAnswer,
+                    'isCorrect' => $correct,
+                    'points' => (int) $question->points,
+                    'earnedPoints' => $correct ? (int) $question->points : 0,
+                ];
             }
-        }
-        if (!empty($lockErrors)) {
-            throw ValidationException::withMessages($lockErrors);
-        }
-        // When locked, the effective submission must use the frozen answers.
-        if (!empty($lockedAnswers)) {
-            $answers = array_merge($answers, $lockedAnswers);
-        }
 
-        $totalPoints = (int) $test->questions->sum('points');
-        $earnedPoints = 0;
-        $results = [];
-        foreach ($test->questions as $question) {
-            $answer = $answers[(string) $question->id] ?? $answers[$question->id] ?? null;
-            $submitted = is_scalar($answer) ? trim((string) $answer) : '';
-            if ($submitted === '') {
-                throw ValidationException::withMessages(['answers' => ['Answer every question before submitting the test.']]);
-            }
-
-            $correctAnswer = trim((string) $question->correct_answer);
-            $isCorrect = $question->question_type === 'short_answer'
-                ? $this->normalizeShortAnswer($submitted) === $this->normalizeShortAnswer($correctAnswer)
-                : mb_strtolower($submitted) === mb_strtolower($correctAnswer);
-            if ($isCorrect) $earnedPoints += (int) $question->points;
-            $result = [
+            $percentage = ($earnedPoints * 100) / $totalPoints;
+            $score = round($percentage, 2);
+            // Passing uses exact points, never a rounded percentage that can award a false pass.
+            $passed = $earnedPoints * 100 >= (int) $test->pass_percentage * $totalPoints;
+            // Legacy score columns are integers; precise percentages live in the result snapshot.
+            $storedScore = (int) floor($percentage);
+            $snapshot = $test->questions->map(fn (TrainingQuestion $question): array => [
                 'id' => $question->id,
                 'question' => $question->question,
-                'questionType' => $question->question_type,
-                'answer' => $submitted,
-                'isCorrect' => $isCorrect,
+                'question_type' => $question->question_type,
+                'options' => $question->displayOptions(),
+                'correct_answer' => $question->correct_answer,
                 'points' => (int) $question->points,
-                'earnedPoints' => $isCorrect ? (int) $question->points : 0,
-            ];
-            if (!$isCorrect) $result['correctAnswer'] = $correctAnswer;
-            $results[] = $result;
-        }
-
-        $score = $totalPoints > 0 ? (int) round(($earnedPoints / $totalPoints) * 100) : 0;
-        $passed = $score >= (int) $test->pass_percentage;
-
-        // Safe JSON encoding. json_encode with JSON_THROW_ON_ERROR throws
-        // JsonException (→ 500) when the payload contains invalid UTF-8, which
-        // is common with PDF-extracted question text. Sanitize instead of throwing.
-        $questionSnapshot = $test->questions->map(fn ($q): array => [
-            'id' => $q->id, 'question' => $q->question, 'question_type' => $q->question_type,
-            'options' => $q->options, 'correct_answer' => $q->correct_answer, 'points' => (int) $q->points,
-        ])->values()->all();
-        $attemptPayload = [
-            'user_id' => $user->id,
-            'training_test_id' => $test->id,
-            'course_id' => $test->course_id,
-            'test_title' => $test->title,
-            'attempt_number' => (int) TrainingTestAttempt::query()
-                ->where('user_id', $user->id)
-                ->where('training_test_id', $test->id)
-                ->max('attempt_number') + 1,
-            'status' => 'completed',
-            'score' => $score,
-            'points_earned' => $earnedPoints,
-            'points_total' => $totalPoints,
-            'passed' => $passed,
-            // Model casts these to array; pass native arrays so the cast json_encodes
-            // once. Never pass pre-encoded JSON strings (that double-encodes).
-            'question_snapshot' => $questionSnapshot,
-            'answers' => $answers,
-            'result_snapshot' => ['score' => $score, 'passed' => $passed, 'questions' => $results],
-            'started_at' => now(),
-            'submitted_at' => now(),
-        ];
-
-        DB::transaction(function () use ($user, $test, $score, $passed, &$results, $attemptPayload): void {
-            TrainingTestAttempt::create($attemptPayload);
-
-            // Only the module-level test gates module completion. Resource/final tests are
-            // assessments that are recorded but do not alter the completion flag.
-            if ($test->placement_type === 'module') {
-                $course = $test->course;
-                $row = TrainingProgress::query()->firstOrCreate(
-                    ['user_id' => $user->id, 'course_id' => $course->id, 'scope_key' => 'course'],
-                    ['subsection_id' => null, 'seconds_spent' => 0, 'test_passed' => false],
-                );
-                $row->test_score = $score;
-                if ($passed) $row->test_passed = true;
-                $row->save();
-
-                $courseSeconds = (int) TrainingProgress::query()
-                    ->where('user_id', $user->id)->where('course_id', $course->id)->sum('seconds_spent');
-                $courseCompleted = $courseSeconds >= (int) $course->estimated_minutes * 60 && (bool) $row->test_passed;
-                $row->forceFill(['completed_at' => $courseCompleted ? ($row->completed_at ?: now()) : null])->save();
-            }
-        });
-
-        $course = $test->course;
-        $courseSeconds = $course ? (int) TrainingProgress::query()
-            ->where('user_id', $user->id)->where('course_id', $course->id)->sum('seconds_spent') : 0;
-        $courseCompleted = $course
-            ? $courseSeconds >= (int) $course->estimated_minutes * 60
-              && ($course->trainingTest === null
-                  || (bool) TrainingProgress::query()
-                      ->where('user_id', $user->id)->where('course_id', $course->id)
-                      ->where('scope_key', 'course')->value('test_passed'))
-            : false;
-
-        return response()->json([
-            'result' => [
+            ])->values()->all();
+            $result = [
                 'score' => $score,
                 'earnedPoints' => $earnedPoints,
                 'totalPoints' => $totalPoints,
@@ -266,79 +182,180 @@ class TrainingAssessmentController extends Controller
                 'passed' => $passed,
                 'testId' => $test->id,
                 'placementType' => $test->placement_type,
-                'testPassed' => $test->placement_type === 'module'
-                    ? (bool) TrainingProgress::query()
-                        ->where('user_id', $user->id)->where('course_id', $test->course_id)
-                        ->where('scope_key', 'course')->value('test_passed')
-                    : $passed,
-                'timeCompleted' => $course ? $courseSeconds >= (int) $course->estimated_minutes * 60 : false,
-                'courseCompleted' => $courseCompleted,
                 'questions' => $results,
-            ],
-        ]);
+            ];
+            $attempt = TrainingTestAttempt::create([
+                'user_id' => $user->id,
+                'training_test_id' => $test->id,
+                'course_id' => $test->course_id,
+                'test_title' => mb_convert_encoding((string) $test->title, 'UTF-8', 'UTF-8'),
+                'attempt_number' => $number,
+                'status' => 'completed',
+                'score' => $storedScore,
+                'points_earned' => $earnedPoints,
+                'points_total' => $totalPoints,
+                'passed' => $passed,
+                'question_snapshot' => $snapshot,
+                'answers' => $effective,
+                'result_snapshot' => $result,
+                'started_at' => now(),
+                'submitted_at' => now(),
+            ]);
+
+            $course = $test->course;
+            if ($course && $test->placement_type === 'module') {
+                $row = TrainingProgress::query()->firstOrCreate(
+                    ['user_id' => $user->id, 'course_id' => $course->id, 'scope_key' => 'course'],
+                    ['subsection_id' => null, 'seconds_spent' => 0, 'test_passed' => false],
+                );
+                $row->test_score = $storedScore;
+                // A later unsuccessful attempt never revokes an already-earned completion.
+                if ($passed) $row->test_passed = true;
+                if ($this->trainingController->isCourseCompleted($course, $this->trainingController->courseSeconds($user, $course), (bool) $row->test_passed)) {
+                    $row->completed_at = $row->completed_at ?: now();
+                }
+                $row->save();
+            }
+
+            $result = $this->attemptResult($attempt, $test);
+            $result += $this->completionState($user, $test);
+            $result['attemptsUsed'] = $attemptsUsed + 1;
+            $result['attemptsRemaining'] = $test->attemptLimit() === null ? null : max(0, $test->attemptLimit() - $attemptsUsed - 1);
+            $result['answerLockMode'] = $test->locksAnswers() ? 'lock' : 'changeable';
+            $result['lockedAnswers'] = (object) ($test->locksAnswers() ? $effective : []);
+
+            return $result;
+        }, 3);
+
+        return $this->json(['result' => $result]);
     }
 
-    private function learnerTest(TrainingTest $test): array
+    private function completedAttempts(User $user, TrainingTest $test)
     {
-        return [
-            'id' => $test->id,
-            'courseId' => (int) $test->course_id,
-            'placementType' => $test->placement_type,
-            'resourceId' => $test->resource_id,
-            'title' => $test->title,
-            'description' => $test->description,
-            'passPercentage' => (int) $test->pass_percentage,
-            'questions' => $test->questions->map(fn ($question): array => [
-                'id' => $question->id,
-                'question' => $question->question,
-                'questionType' => $question->question_type,
-                'options' => $question->options,
-                'points' => (int) $question->points,
-                'sortOrder' => (int) $question->sort_order,
-            ])->values(),
+        return TrainingTestAttempt::query()->where('user_id', $user->id)
+            ->where('training_test_id', $test->id)->where('status', 'completed');
+    }
+
+    /** First submitted values stay frozen, including old double-encoded attempt JSON. */
+    private function frozenAnswers(User $user, TrainingTest $test): array
+    {
+        if (!$test->locksAnswers()) return [];
+        $frozen = [];
+        $attempts = $this->completedAttempts($user, $test)->orderBy('attempt_number')->orderBy('id')->get();
+        foreach ($attempts as $attempt) {
+            if (!is_array($attempt->answers)) {
+                throw new HttpResponseException($this->json(['message' => 'The saved answer history for this test could not be read. Contact an administrator.'], 409));
+            }
+            $snapshotIds = is_array($attempt->question_snapshot)
+                ? array_map('strval', array_column(array_filter($attempt->question_snapshot, fn ($item): bool => is_array($item) && is_scalar($item['id'] ?? null)), 'id'))
+                : [];
+            foreach ($test->questions as $question) {
+                $qid = (string) $question->id;
+                // A later question must not inherit an unrelated numeric key from an old
+                // malformed attempt. Use the attempt's own question IDs when available.
+                if ($snapshotIds && !in_array($qid, $snapshotIds, true)) continue;
+                $value = $attempt->answers[$qid] ?? null;
+                if (!array_key_exists($qid, $frozen) && in_array($qid, $snapshotIds, true)
+                    && (!is_scalar($value) || trim((string) $value) === '')) {
+                    throw new HttpResponseException($this->json(['message' => 'The saved answer history for this test is incomplete. Contact an administrator.'], 409));
+                }
+                if (!array_key_exists($qid, $frozen) && is_scalar($value) && trim((string) $value) !== '') {
+                    $frozen[$qid] = (string) $value;
+                }
+            }
+            if (count($frozen) === $test->questions->count()) break;
+        }
+
+        return $frozen;
+    }
+
+    private function learnerTest(User $user, TrainingTest $test): array
+    {
+        $used = $this->completedAttempts($user, $test)->count();
+        $latest = $this->completedAttempts($user, $test)->orderByDesc('attempt_number')->orderByDesc('id')->first();
+        $remaining = $test->attemptLimit() === null ? null : max(0, $test->attemptLimit() - $used);
+        $lastResult = $latest ? $this->attemptResult($latest, $test) + $this->completionState($user, $test) : null;
+
+        return $test->learnerData() + [
+            'attemptsUsed' => $used,
+            'attemptsRemaining' => $remaining,
+            'canSubmit' => $test->configurationError() === null && ($remaining === null || $remaining > 0),
+            'lockedAnswers' => (object) $this->frozenAnswers($user, $test),
+            'lastResult' => $lastResult,
         ];
     }
 
-    private function normalizeShortAnswer(string $value): string
+    /** Review a stored attempt, without regrading it against today's edited questions. */
+    private function attemptResult(TrainingTestAttempt $attempt, TrainingTest $test): array
     {
-        $normalized = preg_replace('/\s+/u', ' ', trim($value)) ?? trim($value);
-        return mb_strtolower($normalized);
+        $snapshot = $attempt->result_snapshot;
+        $questions = is_array($snapshot) && is_array($snapshot['questions'] ?? null) ? $snapshot['questions'] : [];
+        $questionSnapshot = is_array($attempt->question_snapshot) ? collect($attempt->question_snapshot)
+            ->filter(fn ($item): bool => is_array($item) && is_scalar($item['id'] ?? null))->keyBy('id') : collect();
+        $review = [];
+        foreach ($questions as $item) {
+            if (!is_array($item) || !is_scalar($item['id'] ?? null)) continue;
+            $storedQuestion = $questionSnapshot->get($item['id'], []);
+            $row = [
+                'id' => $item['id'],
+                'question' => is_string($item['question'] ?? null) ? $item['question'] : '',
+                'questionType' => is_string($item['questionType'] ?? null) ? $item['questionType'] : null,
+                'answer' => is_scalar($item['answer'] ?? null) ? (string) $item['answer'] : '',
+                'isCorrect' => isset($item['isCorrect']) ? (bool) $item['isCorrect'] : null,
+                'points' => (int) ($item['points'] ?? 0),
+                'earnedPoints' => (int) ($item['earnedPoints'] ?? 0),
+            ];
+            if ($test->showsAnswers()) {
+                $correct = $item['correctAnswer'] ?? $storedQuestion['correct_answer'] ?? null;
+                if (is_scalar($correct)) $row['correctAnswer'] = (string) $correct;
+            }
+            $review[] = $row;
+        }
+
+        return [
+            'attemptId' => $attempt->id,
+            'attemptNumber' => (int) $attempt->attempt_number,
+            'score' => is_numeric($snapshot['score'] ?? null) ? (float) $snapshot['score'] : (int) $attempt->score,
+            'earnedPoints' => (int) $attempt->points_earned,
+            'totalPoints' => (int) $attempt->points_total,
+            'passPercentage' => (int) ($snapshot['passPercentage'] ?? $test->pass_percentage),
+            'passed' => (bool) $attempt->passed,
+            'testId' => $test->id,
+            'placementType' => $snapshot['placementType'] ?? $test->placement_type,
+            'questions' => $review,
+            'reviewUnavailable' => empty($review),
+        ];
     }
 
-    /**
-     * Return the learner's locked answers for a test (#5).
-     *
-     * When the test is configured for one-time selection, a learner who has
-     * already submitted an answer to a question cannot change it. The frontend
-     * calls this on load so it can render those answers as permanently selected
-     * (disabled) and survive a page refresh. The backend enforces the lock on
-     * every submission; this endpoint only feeds the UI.
-     */
+    private function completionState(User $user, TrainingTest $test): array
+    {
+        $course = $test->course;
+        $seconds = $course ? $this->trainingController->courseSeconds($user, $course) : 0;
+        $passed = $course && (bool) TrainingProgress::query()->where('user_id', $user->id)
+            ->where('course_id', $course->id)->where('scope_key', 'course')->value('test_passed');
+
+        return [
+            'testPassed' => (bool) $passed,
+            'timeCompleted' => $course ? $this->trainingController->isModuleTimeComplete($course, $seconds) : false,
+            'courseCompleted' => $course ? $this->trainingController->isCourseCompleted($course, $seconds, (bool) $passed) : false,
+        ];
+    }
+
     public function lockedAnswers(Request $request, int $testId): JsonResponse
     {
-        $test = TrainingTest::query()->with('questions')->findOrFail($testId);
-        if (!$this->canAccessTest($request->user(), $test)) {
-            return response()->json(['message' => 'This test is not available yet.'], 403);
-        }
-        if (!$test->locksAnswers()) {
-            return response()->json(['locked' => false, 'lockedAnswers' => []]);
-        }
-        $previous = TrainingTestAttempt::query()
-            ->where('user_id', $request->user()->id)
-            ->where('training_test_id', $test->id)
-            ->orderByDesc('attempt_number')
-            ->first();
-        $locked = [];
-        if ($previous && is_array($previous->answers)) {
-            foreach ($test->questions as $question) {
-                $qid = (string) $question->id;
-                $val = $previous->answers[$qid] ?? null;
-                if (is_scalar($val) && trim((string) $val) !== '') {
-                    $locked[$qid] = (string) $val;
-                }
-            }
-        }
+        $test = TrainingTest::with('questions')->findOrFail($testId);
+        $this->requireAccess($request->user(), $test);
+        $answers = $this->frozenAnswers($request->user(), $test);
 
-        return response()->json(['locked' => !empty($locked), 'lockedAnswers' => $locked]);
+        return $this->json([
+            'locked' => !empty($answers),
+            'answerLockMode' => $test->locksAnswers() ? 'lock' : 'changeable',
+            'lockedAnswers' => (object) $answers,
+        ]);
+    }
+
+    private function json(array $data, int $status = 200): JsonResponse
+    {
+        return response()->json($data, $status, [], JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_UNICODE);
     }
 }

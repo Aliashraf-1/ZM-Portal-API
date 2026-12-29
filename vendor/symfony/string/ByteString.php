@@ -56,7 +56,38 @@ class ByteString extends AbstractString
             throw new InvalidArgumentException('The length of the alphabet must in the [2^1, 2^56] range.');
         }
 
-        return new static((new Randomizer())->getBytesFromString($alphabet, $length));
+        if (\PHP_VERSION_ID >= 80300) {
+            return new static((new Randomizer())->getBytesFromString($alphabet, $length));
+        }
+
+        $ret = '';
+        while ($length > 0) {
+            $urandomLength = (int) ceil(2 * $length * $bits / 8.0);
+            $data = random_bytes($urandomLength);
+            $unpackedData = 0;
+            $unpackedBits = 0;
+            for ($i = 0; $i < $urandomLength && $length > 0; ++$i) {
+                // Unpack 8 bits
+                $unpackedData = ($unpackedData << 8) | \ord($data[$i]);
+                $unpackedBits += 8;
+
+                // While we have enough bits to select a character from the alphabet, keep
+                // consuming the random data
+                for (; $unpackedBits >= $bits && $length > 0; $unpackedBits -= $bits) {
+                    $index = ($unpackedData & ((1 << $bits) - 1));
+                    $unpackedData >>= $bits;
+                    // Unfortunately, the alphabet size is not necessarily a power of two.
+                    // Worst case, it is 2^k + 1, which means we need (k+1) bits and we
+                    // have around a 50% chance of missing as k gets larger
+                    if ($index < $alphabetSize) {
+                        $ret .= $alphabet[$index];
+                        --$length;
+                    }
+                }
+            }
+        }
+
+        return new static($ret);
     }
 
     public function bytesAt(int $offset): array
@@ -204,17 +235,8 @@ class ByteString extends AbstractString
         return \strlen($this->string);
     }
 
-    /**
-     * @param string|null $regexp A pattern matching the parts to convert, or null to convert the whole string
-     */
-    public function lower(/* ?string $regexp = null */): static
+    public function lower(): static
     {
-        $regexp = 1 <= \func_num_args() ? func_get_arg(0) : null;
-
-        if (null !== $regexp) {
-            return $this->replaceMatches($regexp, static fn (array $m): string => strtolower($m[0]));
-        }
-
         $str = clone $this;
         $str->string = strtolower($str->string);
 
@@ -285,9 +307,6 @@ class ByteString extends AbstractString
         return $str;
     }
 
-    /**
-     * @param-immediately-invoked-callable $to
-     */
     public function replaceMatches(string $fromRegexp, string|callable $to): static
     {
         if ($this->ignoreCase) {
@@ -391,18 +410,8 @@ class ByteString extends AbstractString
         return '' !== $prefix && 0 === ($this->ignoreCase ? strncasecmp($this->string, $prefix, \strlen($prefix)) : strncmp($this->string, $prefix, \strlen($prefix)));
     }
 
-    /**
-     * @param string|null $regexp A pattern matching the parts to convert, or null to convert the whole string;
-     *                            when set, every match is converted and $allWords is ignored
-     */
-    public function title(bool $allWords = false /* , ?string $regexp = null */): static
+    public function title(bool $allWords = false): static
     {
-        $regexp = 2 <= \func_num_args() ? func_get_arg(1) : null;
-
-        if (null !== $regexp) {
-            return $this->replaceMatches($regexp, static fn (array $m): string => ucwords(strtolower($m[0])));
-        }
-
         $str = clone $this;
         $str->string = $allWords ? ucwords($str->string) : ucfirst($str->string);
 
@@ -475,17 +484,8 @@ class ByteString extends AbstractString
         return $str;
     }
 
-    /**
-     * @param string|null $regexp A pattern matching the parts to convert, or null to convert the whole string
-     */
-    public function upper(/* ?string $regexp = null */): static
+    public function upper(): static
     {
-        $regexp = 1 <= \func_num_args() ? func_get_arg(0) : null;
-
-        if (null !== $regexp) {
-            return $this->replaceMatches($regexp, static fn (array $m): string => strtoupper($m[0]));
-        }
-
         $str = clone $this;
         $str->string = strtoupper($str->string);
 

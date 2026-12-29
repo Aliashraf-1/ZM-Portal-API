@@ -3,6 +3,14 @@
 return [
     'default' => env('DB_CONNECTION', 'mysql'),
     'connections' => [
+        // Used by the isolated regression suite; production still defaults to MySQL.
+        'sqlite' => [
+            'driver' => 'sqlite',
+            'database' => env('DB_DATABASE', database_path('database.sqlite')),
+            'prefix' => '',
+            'foreign_key_constraints' => true,
+            'busy_timeout' => 5000,
+        ],
         'mysql' => [
             'driver' => 'mysql',
             'url' => env('DB_URL'),
@@ -18,9 +26,10 @@ return [
             'prefix_indexes' => true,
             'strict' => true,
             'engine' => null,
-            'options' => extension_loaded('pdo_mysql') ? array_filter([
+            'options' => extension_loaded('pdo_mysql') ? [
                 PDO::ATTR_EMULATE_PREPARES => false,
-            ]) : [],
+                PDO::ATTR_TIMEOUT => max(1, min(30, (int) env('DB_CONNECT_TIMEOUT', 5))),
+            ] : [],
         ],
     ],
     'migrations' => [

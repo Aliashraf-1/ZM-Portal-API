@@ -33,11 +33,6 @@ final class NativeClock implements ClockInterface
         return DatePoint::createFromInterface(new \DateTimeImmutable('now', $this->timezone));
     }
 
-    public function getTimezone(): \DateTimeZone
-    {
-        return $this->timezone;
-    }
-
     public function sleep(float|int $seconds): void
     {
         if (0 < $s = (int) $seconds) {
@@ -54,8 +49,14 @@ final class NativeClock implements ClockInterface
      */
     public function withTimeZone(\DateTimeZone|string $timezone): static
     {
-        if (\is_string($timezone)) {
+        if (\PHP_VERSION_ID >= 80300 && \is_string($timezone)) {
             $timezone = new \DateTimeZone($timezone);
+        } elseif (\is_string($timezone)) {
+            try {
+                $timezone = new \DateTimeZone($timezone);
+            } catch (\Exception $e) {
+                throw new \DateInvalidTimeZoneException($e->getMessage(), $e->getCode(), $e);
+            }
         }
 
         $clone = clone $this;

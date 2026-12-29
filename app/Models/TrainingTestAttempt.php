@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Casts\JsonArray;
 use Illuminate\Database\Eloquent\Model;
 
 class TrainingTestAttempt extends Model
@@ -15,9 +16,9 @@ class TrainingTestAttempt extends Model
     protected function casts(): array
     {
         return [
-            'question_snapshot' => 'array',
-            'answers' => 'array',
-            'result_snapshot' => 'array',
+            'question_snapshot' => JsonArray::class,
+            'answers' => JsonArray::class,
+            'result_snapshot' => JsonArray::class,
             'attempt_number' => 'integer',
             'score' => 'integer',
             'points_earned' => 'integer',

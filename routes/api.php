@@ -11,6 +11,15 @@ use App\Http\Controllers\Api\RoleController;
 use App\Http\Controllers\Api\TrainingController;
 use Illuminate\Support\Facades\Route;
 
+Route::get('/health', function (\App\Services\PortalHealthCheck $health): \Illuminate\Http\JsonResponse {
+    $report = $health->inspect();
+    // Public health output intentionally omits table names, paths and configuration.
+    return response()->json([
+        'status' => $report['ready'] ? 'ok' : 'unavailable',
+        'release' => $report['release'],
+    ], $report['ready'] ? 200 : 503)->header('Cache-Control', 'no-store');
+})->middleware('throttle:30,1');
+
 Route::prefix('auth')->group(function (): void {
     Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:8,1');
     Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');

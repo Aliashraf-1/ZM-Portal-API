@@ -48,14 +48,15 @@ class TrainingCourse extends Model
     }
 
     /**
-     * The module-level test (placement_type = module). This is the assessment that gates
-     * module completion / next-module unlock, preserving the original single-test behaviour.
+     * The latest published module test is active. Publishing a replacement does not delete
+     * older tests or attempts; an unpublished draft never masks the current assessment.
      */
     public function trainingTest()
     {
         return $this->hasOne(TrainingTest::class, 'course_id')
             ->where('placement_type', 'module')
-            ->orderBy('sort_order');
+            ->where('is_published', true)
+            ->orderByDesc('id');
     }
 
     /**
@@ -63,6 +64,9 @@ class TrainingCourse extends Model
      */
     public function finalTest()
     {
-        return $this->hasOne(TrainingTest::class, 'course_id')->where('placement_type', 'final');
+        return $this->hasOne(TrainingTest::class, 'course_id')
+            ->where('placement_type', 'final')
+            ->where('is_published', true)
+            ->orderByDesc('id');
     }
 }

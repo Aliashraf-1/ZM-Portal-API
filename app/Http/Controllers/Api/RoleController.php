@@ -6,8 +6,12 @@ use App\Http\Controllers\Controller;
 use App\Models\TrainingRole;
 use App\Models\TrainingSubsection;
 use App\Models\User;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 
 /**
  * Admin management of training roles (#3/#4):
@@ -19,6 +23,8 @@ class RoleController extends Controller
 {
     public function index(): JsonResponse
     {
+        if ($unavailable = $this->schemaUnavailable()) return $unavailable;
+
         $roles = TrainingRole::query()
             ->with('sections:id,slug,title')
             ->orderBy('sort_order')
@@ -32,50 +38,67 @@ class RoleController extends Controller
 
     public function store(Request $request): JsonResponse
     {
+        if ($unavailable = $this->schemaUnavailable()) return $unavailable;
+
         $data = $request->validate([
             'name' => ['required', 'string', 'max:120'],
             'description' => ['nullable', 'string', 'max:500'],
         ]);
 
-        $slug = $this->uniqueSlug(strtolower(trim($data['name'])));
+        return $this->retrySlugConflict(function () use ($data): JsonResponse {
+            // Serialize inside the transaction too. A failed relation query must not leave
+            // behind a created role while the client receives an error and retries it.
+            $role = DB::transaction(function () use ($data): array {
+                $role = TrainingRole::create([
+                    'name' => trim($data['name']),
+                    'slug' => $this->uniqueSlug($data['name']),
+                    'description' => $data['description'] ?? null,
+                ]);
 
-        $role = TrainingRole::create([
-            'name' => $data['name'],
-            'slug' => $slug,
-            'description' => $data['description'] ?? null,
-        ]);
+                return $this->serializeRole($role->load('sections:id,slug,title'));
+            });
 
-        return response()->json(['role' => $this->serializeRole($role)], 201);
+            return response()->json(['role' => $role], 201);
+        });
     }
 
     public function update(Request $request, int $id): JsonResponse
     {
-        $role = TrainingRole::findOrFail($id);
+        if ($unavailable = $this->schemaUnavailable()) return $unavailable;
+
         $data = $request->validate([
             'name' => ['sometimes', 'required', 'string', 'max:120'],
             'description' => ['nullable', 'string', 'max:500'],
         ]);
 
-        if (isset($data['name'])) {
-            $role->name = $data['name'];
-            if ($role->slug !== $this->uniqueSlug(strtolower(trim($data['name'])), $role->id)) {
-                $role->slug = $this->uniqueSlug(strtolower(trim($data['name'])), $role->id);
-            }
-        }
-        if (array_key_exists('description', $data)) {
-            $role->description = $data['description'];
-        }
-        $role->save();
+        return $this->retrySlugConflict(function () use ($data, $id): JsonResponse {
+            $role = DB::transaction(function () use ($data, $id): array {
+                $role = TrainingRole::findOrFail($id);
+                if (isset($data['name'])) {
+                    $role->name = trim($data['name']);
+                    $role->slug = $this->uniqueSlug($data['name'], $role->id);
+                }
+                if (array_key_exists('description', $data)) {
+                    $role->description = $data['description'];
+                }
+                $role->save();
 
-        return response()->json(['role' => $this->serializeRole($role->refresh())]);
+                return $this->serializeRole($role->load('sections:id,slug,title'));
+            });
+
+            return response()->json(['role' => $role]);
+        });
     }
 
     public function destroy(int $id): JsonResponse
     {
+        if ($unavailable = $this->schemaUnavailable()) return $unavailable;
+
         $role = TrainingRole::findOrFail($id);
-        // Clear any learner currently selected to this role so they fall back to no restriction.
-        User::where('selected_role_id', $role->id)->update(['selected_role_id' => null]);
-        $role->delete();
+        DB::transaction(function () use ($role): void {
+            User::where('selected_role_id', $role->id)->update(['selected_role_id' => null]);
+            $role->delete();
+        });
 
         return response()->json(['message' => 'Role deleted.']);
     }
@@ -86,17 +109,21 @@ class RoleController extends Controller
      */
     public function syncSections(Request $request, int $id): JsonResponse
     {
+        if ($unavailable = $this->schemaUnavailable()) return $unavailable;
+
         $role = TrainingRole::findOrFail($id);
         $data = $request->validate([
-            'section_ids' => ['required', 'array'],
-            'section_ids.*' => ['integer'],
+            // An explicit [] clears assignments; a missing field must not clear them.
+            'section_ids' => ['present', 'array'],
+            'section_ids.*' => ['integer', 'distinct', 'exists:training_subsections,id'],
         ]);
 
-        $validIds = TrainingSubsection::whereIn('id', $data['section_ids'])->pluck('id')->all();
+        $result = DB::transaction(function () use ($role, $data): array {
+            $role->sections()->sync($data['section_ids']);
+            return $this->serializeRole($role->load('sections:id,slug,title'));
+        });
 
-        $role->sections()->sync($validIds);
-
-        return response()->json(['role' => $this->serializeRole($role->refresh()->load('sections:id,slug,title'))]);
+        return response()->json(['role' => $result]);
     }
 
     /**
@@ -104,24 +131,23 @@ class RoleController extends Controller
      */
     public function syncUserRoles(Request $request, int $userId): JsonResponse
     {
+        if ($unavailable = $this->schemaUnavailable()) return $unavailable;
+
         $user = User::findOrFail($userId);
         $data = $request->validate([
-            // `sometimes|array` (not `required`) so an admin can clear all roles by sending
-            // an empty array — Laravel's `required` rule rejects empty arrays.
-            'role_ids' => ['sometimes', 'array'],
-            'role_ids.*' => ['integer'],
+            'role_ids' => ['present', 'array'],
+            'role_ids.*' => ['integer', 'distinct', 'exists:training_roles,id'],
         ]);
 
-        $roleIds = $data['role_ids'] ?? [];
-        $validIds = TrainingRole::whereIn('id', $roleIds)->pluck('id')->all();
-
-        $user->roles()->sync($validIds);
-
-        // Keep the selected role valid; if it is no longer assigned, reset it.
-        if ($user->selected_role_id && ! in_array($user->selected_role_id, $validIds, true)) {
-            $user->selected_role_id = null;
-            $user->save();
-        }
+        $validIds = array_map('intval', $data['role_ids']);
+        DB::transaction(function () use ($user, $validIds): void {
+            $user->roles()->sync($validIds);
+            // Keep the selected role valid even when the DB driver returns an ID as a string.
+            if ($user->selected_role_id && ! in_array((int) $user->selected_role_id, $validIds, true)) {
+                $user->selected_role_id = null;
+                $user->save();
+            }
+        });
 
         return response()->json(['user' => [
             'id' => $user->id,
@@ -151,8 +177,50 @@ class RoleController extends Controller
         ];
     }
 
-    private function uniqueSlug(string $base, ?int $ignoreId = null): string
+    private function schemaUnavailable(): ?JsonResponse
     {
+        foreach (['training_roles', 'training_role_sections', 'training_role_user'] as $table) {
+            if (! Schema::hasTable($table)) {
+                return $this->schemaUnavailableResponse();
+            }
+        }
+        if (! Schema::hasColumn('users', 'selected_role_id')) {
+            return $this->schemaUnavailableResponse();
+        }
+
+        return null;
+    }
+
+    private function schemaUnavailableResponse(): JsonResponse
+    {
+        return response()->json([
+            'code' => 'ROLE_SCHEMA_NOT_READY',
+            'message' => 'Training role setup is incomplete. Apply the pending database migrations on the API server, then retry.',
+        ], 503);
+    }
+
+    private function retrySlugConflict(callable $operation): JsonResponse
+    {
+        // Two simultaneous requests can choose the same unused slug. The unique index
+        // remains the authority; retry the whole transaction after such a conflict.
+        for ($attempt = 0; $attempt < 3; $attempt++) {
+            try {
+                return $operation();
+            } catch (UniqueConstraintViolationException $exception) {
+                if ($attempt === 2) {
+                    report($exception);
+                    return response()->json(['message' => 'Another role was saved at the same time. Please retry.'], 409);
+                }
+            }
+        }
+
+        // The loop always returns or throws.
+        throw new \LogicException('Role save did not complete.');
+    }
+
+    private function uniqueSlug(string $name, ?int $ignoreId = null): string
+    {
+        $base = Str::limit(Str::slug(trim($name)) ?: 'role', 180, '');
         $slug = $base;
         $i = 1;
         while (true) {

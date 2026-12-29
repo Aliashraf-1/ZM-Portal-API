@@ -4,5 +4,6 @@
 .env
 .env.backup
 .phpunit.result.cache
+.phpunit.cache/
+/storage/framework/testing/
 /storage/*.key
-composer.lock

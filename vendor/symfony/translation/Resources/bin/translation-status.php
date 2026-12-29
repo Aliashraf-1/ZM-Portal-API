@@ -145,10 +145,10 @@ function calculateTranslationStatus($originalFilePath, $translationFilePaths): a
 
 function isTranslationCompleted(array $translationStatus): bool
 {
-    return $translationStatus['total'] === $translationStatus['translated'] && !$translationStatus['mismatches'] && !$translationStatus['mixedAlphabetWords'];
+    return $translationStatus['total'] === $translationStatus['translated'] && 0 === count($translationStatus['mismatches']) && 0 === count($translationStatus['mixedAlphabetWords']);
 }
 
-function printTranslationStatus($originalFilePath, $translationStatus, $verboseOutput, $includeCompletedLanguages): void
+function printTranslationStatus($originalFilePath, $translationStatus, $verboseOutput, $includeCompletedLanguages)
 {
     printTitle($originalFilePath);
     printTable($translationStatus, $verboseOutput, $includeCompletedLanguages);
@@ -221,15 +221,15 @@ function findMixedAlphabetWords($filePath): array
     return $words;
 }
 
-function printTitle($title): void
+function printTitle($title)
 {
     echo $title.\PHP_EOL;
     echo str_repeat('=', strlen($title)).\PHP_EOL.\PHP_EOL;
 }
 
-function printTable($translations, $verboseOutput, bool $includeCompletedLanguages): void
+function printTable($translations, $verboseOutput, bool $includeCompletedLanguages)
 {
-    if (!$translations) {
+    if (0 === count($translations)) {
         echo 'No translations found';
 
         return;
@@ -292,17 +292,17 @@ function printTable($translations, $verboseOutput, bool $includeCompletedLanguag
     }
 }
 
-function textColorGreen(): void
+function textColorGreen()
 {
     echo "\033[32m";
 }
 
-function textColorRed(): void
+function textColorRed()
 {
     echo "\033[31m";
 }
 
-function textColorNormal(): void
+function textColorNormal()
 {
     echo "\033[0m";
 }

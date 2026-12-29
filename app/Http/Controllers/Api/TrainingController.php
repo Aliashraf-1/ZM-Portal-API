@@ -16,6 +16,28 @@ use Illuminate\Support\Collection;
 
 class TrainingController extends Controller
 {
+    private ?Request $accessRequest = null;
+    private array $sectionAccess = [];
+    private array $courseAccess = [];
+    private array $courseUnlocks = [];
+
+    public function resetAccessCache(): void
+    {
+        $this->accessRequest = request();
+        $this->sectionAccess = [];
+        $this->courseAccess = [];
+        $this->courseUnlocks = [];
+    }
+
+    private function accessKey(User $user): string
+    {
+        // Controllers may be retained by a long-running worker or a test application.
+        // Cache read-only policy decisions only for the current HTTP request.
+        if ($this->accessRequest !== request()) $this->resetAccessCache();
+
+        return $user->id.':'.$user->role.':'.($user->selected_role_id ?? 'all');
+    }
+
     private function isAdmin(User $user): bool
     {
         return $user->role === 'admin';
@@ -24,23 +46,30 @@ class TrainingController extends Controller
     /**
      * IDs of sections the learner may see, filtered by their selected role (#3/#4).
      *
-     * Returns null when there is NO restriction: admins, and learners who have not yet picked a
-     * role (so existing content keeps working until roles are configured). When a role IS selected,
-     * a section is visible if it has no role assignment (visible to every role) or if the selected
-     * role is one of its assigned roles.
+     * A selected role filters assigned roles. Clearing it shows the union of the learner's
+     * assigned roles, never every restricted section. Unassigned sections remain public.
      */
     private function accessibleSectionIds(User $user): ?array
     {
         if ($this->isAdmin($user)) return null;
-        if (! $user->selected_role_id) return null;
+        $key = $this->accessKey($user);
+        if (array_key_exists($key, $this->sectionAccess)) return $this->sectionAccess[$key];
+        $roleIds = $user->roles()->pluck('training_roles.id')->map(fn ($id): int => (int) $id)->all();
+        if ($user->selected_role_id) {
+            $selected = (int) $user->selected_role_id;
+            $roleIds = in_array($selected, $roleIds, true) ? [$selected] : [];
+        }
 
-        return TrainingSubsection::query()
+        return $this->sectionAccess[$key] = TrainingSubsection::query()
             ->leftJoin('training_role_sections', 'training_role_sections.subsection_id', '=', 'training_subsections.id')
-            ->where(function ($query) use ($user): void {
+            ->where(function ($query) use ($roleIds): void {
                 $query->whereNull('training_role_sections.id')
-                    ->orWhere('training_role_sections.role_id', $user->selected_role_id);
+                    ->orWhereIn('training_role_sections.role_id', $roleIds);
             })
+            ->where('training_subsections.is_active', true)
+            ->distinct()
             ->pluck('training_subsections.id')
+            ->map(fn ($id): int => (int) $id)
             ->all();
     }
 
@@ -48,16 +77,29 @@ class TrainingController extends Controller
      * Whether the learner may open this course. A course is visible if it has at least one
      * accessible section, or it has no sections at all (module-level resources only).
      */
-    private function courseAccessible(User $user, TrainingCourse $course): bool
+    public function courseAccessible(User $user, TrainingCourse $course): bool
     {
+        if ($this->isAdmin($user)) return true;
+        if (!$course->is_active) return false;
+        $key = $this->accessKey($user).':'.$course->id;
+        if (array_key_exists($key, $this->courseAccess)) return $this->courseAccess[$key];
         $filter = $this->accessibleSectionIds($user);
         if ($filter === null) return true;
 
-        if ($course->subsections->isEmpty()) return true;
+        $sections = $course->subsections->where('is_active', true);
+        if ($sections->isEmpty()) return $this->courseAccess[$key] = true;
 
-        return $course->subsections->contains(
-            fn (TrainingSubsection $section): bool => in_array($section->id, $filter, true)
+        return $this->courseAccess[$key] = $sections->contains(
+            fn (TrainingSubsection $section): bool => in_array((int) $section->id, $filter, true)
         );
+    }
+
+    public function sectionAccessible(User $user, TrainingSubsection $section): bool
+    {
+        if ($this->isAdmin($user)) return true;
+        if (!$section->is_active || !$section->course?->is_active) return false;
+
+        return in_array((int) $section->id, $this->accessibleSectionIds($user) ?? [], true);
     }
 
     public function index(Request $request): JsonResponse
@@ -84,11 +126,11 @@ class TrainingController extends Controller
             $seconds = (int) $rows->sum('seconds_spent');
             $testPassed = (bool) ($rows->firstWhere('scope_key', 'course')?->test_passed ?? false);
             $unlocked = $isAdmin ? true : $previousTimeComplete;
-            $serialized[] = $this->serializeCourse($course, $user, false, $unlocked, $seconds, $testPassed, $isAdmin);
-            $previousTimeComplete = $this->isModuleTimeComplete($course, $seconds);
+            $serialized[] = $this->serializeCourse($course, $user, false, $unlocked, $seconds, $testPassed, $isAdmin, $rows);
+            $previousTimeComplete = $previousTimeComplete && $this->isModuleTimeComplete($course, $seconds);
         }
 
-        return response()->json(['courses' => $serialized]);
+        return response()->json(['courses' => $serialized], 200, [], JSON_INVALID_UTF8_SUBSTITUTE);
     }
 
     public function show(Request $request, string $slug): JsonResponse
@@ -104,7 +146,7 @@ class TrainingController extends Controller
         // Admins bypass every lock: they see every module and all of its data regardless of
         // time, sequence, or test state.
         if (!$isAdmin && !$this->isUnlocked($user, $course)) {
-            return response()->json(['message' => 'Complete the previous training time requirement and test to unlock this module.'], 403);
+            return response()->json(['message' => 'Complete the required time in the earlier modules available to you to unlock this training.'], 403);
         }
 
         // Role scope (#3/#4): a learner may only open a course their selected role can access.
@@ -128,7 +170,7 @@ class TrainingController extends Controller
 
         return response()->json([
             'course' => $this->serializeCourse($course, $user, true, true, $seconds, $testPassed, $isAdmin, $rows),
-        ]);
+        ], 200, [], JSON_INVALID_UTF8_SUBSTITUTE);
     }
 
     public function progress(Request $request): JsonResponse
@@ -136,7 +178,7 @@ class TrainingController extends Controller
         $user = $request->user();
         $courses = TrainingCourse::query()
             ->where('is_active', true)
-            ->with(['trainingTest:id,course_id', 'subsections'])
+            ->with(['trainingTest:id,course_id,is_published', 'subsections'])
             ->orderBy('sort_order')
             ->orderBy('id')
             ->get()
@@ -154,14 +196,17 @@ class TrainingController extends Controller
             $testPassed = (bool) ($courseRow?->test_passed ?? false);
             $sectionTimes = [];
             foreach ($rows->whereNotNull('subsection_id') as $row) {
-                if ($row->subsection) $sectionTimes[$row->subsection->slug] = (int) $row->seconds_spent;
+                if ($row->subsection) {
+                    $slug = $row->subsection->slug;
+                    $sectionTimes[$slug] = ($sectionTimes[$slug] ?? 0) + (int) $row->seconds_spent;
+                }
             }
 
             $result[$course->slug] = [
                 'seconds' => $seconds,
                 'estimatedSeconds' => (int) $course->estimated_minutes * 60,
                 'timeCompleted' => $seconds >= (int) $course->estimated_minutes * 60,
-                'testRequired' => $course->trainingTest !== null,
+                'testRequired' => $course->trainingTest?->isPublished() ?? false,
                 'testPassed' => $testPassed,
                 'testScore' => $courseRow?->test_score,
                 'completed' => $this->isCourseCompleted($course, $seconds, $testPassed),
@@ -180,8 +225,11 @@ class TrainingController extends Controller
         if ($this->isAdmin($user)) {
             return true;
         }
+        if (!$this->courseAccessible($user, $course)) return false;
+        $key = $this->accessKey($user).':'.$course->id;
+        if (array_key_exists($key, $this->courseUnlocks)) return $this->courseUnlocks[$key];
 
-        $previous = TrainingCourse::query()
+        $previousCourses = TrainingCourse::query()
             ->where('is_active', true)
             ->where(function ($query) use ($course): void {
                 $query->where('sort_order', '<', $course->sort_order)
@@ -189,15 +237,21 @@ class TrainingController extends Controller
                         $tie->where('sort_order', $course->sort_order)->where('id', '<', $course->id);
                     });
             })
-            ->orderByDesc('sort_order')
-            ->orderByDesc('id')
-            ->first();
-
-        if (!$previous) return true;
+            ->with('subsections')
+            ->orderBy('sort_order')
+            ->orderBy('id')
+            ->get();
 
         // Only the admin-set time gates the next module. The module test is a separate
-        // completion step and does not block the next module from opening.
-        return $this->isModuleTimeComplete($previous, $this->courseSeconds($user, $previous));
+        // completion step. Courses hidden by role assignments are not prerequisites.
+        foreach ($previousCourses as $previous) {
+            if ($this->courseAccessible($user, $previous)
+                && !$this->isModuleTimeComplete($previous, $this->courseSeconds($user, $previous))) {
+                return $this->courseUnlocks[$key] = false;
+            }
+        }
+
+        return $this->courseUnlocks[$key] = true;
     }
 
     /**
@@ -250,26 +304,70 @@ class TrainingController extends Controller
     {
         $resource->loadMissing(['subsection.resources', 'course.resources']);
         if ($resource->subsection_id && $resource->subsection) {
-            return $resource->subsection->resources->sortBy('sort_order')->values();
+            return $resource->subsection->resources->sortBy([['sort_order', 'asc'], ['id', 'asc']])->values();
         }
         return $resource->course
-            ? $resource->course->resources->sortBy('sort_order')->values()
+            ? $resource->course->resources->sortBy([['sort_order', 'asc'], ['id', 'asc']])->values()
             : collect([$resource]);
     }
 
     /**
      * Whether a learner may access a resource, given the admin-set sequence order.
      * The first resource in a group is always unlocked; every later resource is locked until
-     * the immediately preceding resource in the *same group* is completed. Admins always unlocked.
+     * every preceding resource in the same group is completed. A zero-time item must not
+     * let a learner skip an earlier required item. Admins always remain unlocked.
      */
-    public function isResourceUnlocked(User $user, TrainingResource $resource, ?Collection $sequence = null): bool
+    public function isResourceUnlocked(User $user, TrainingResource $resource, ?Collection $sequence = null, ?Collection $progressRows = null): bool
     {
         if ($this->isAdmin($user)) return true;
+        if (!$resource->course || !$this->isUnlocked($user, $resource->course)) return false;
+        if ($resource->subsection_id
+            && (!$resource->subsection || !$this->sectionAccessible($user, $resource->subsection))) {
+            return false;
+        }
         $sequence = $sequence ?? $this->resourceGroupSequence($resource);
-        $index = $sequence->search(fn (TrainingResource $item): bool => $item->id === $resource->id);
-        if ($index === false || $index <= 0) return true;
-        $previous = $sequence[$index - 1];
-        return $this->resourceCompleted($user, $previous);
+        $index = $sequence->search(fn (TrainingResource $item): bool => (int) $item->id === (int) $resource->id);
+        if ($index === false) return false;
+        $previous = $sequence->take($index)->filter(fn (TrainingResource $item): bool => (int) $item->required_minutes > 0);
+        if ($previous->isEmpty()) return true;
+        $rows = $progressRows ?? TrainingProgress::query()->where('user_id', $user->id)
+            ->where('course_id', $resource->course_id)->whereIn('resource_id', $previous->pluck('id'))->get();
+        $seconds = $rows->groupBy('resource_id')->map(fn (Collection $items): int => (int) $items->sum('seconds_spent'));
+        foreach ($previous as $item) {
+            if ((int) $seconds->get($item->id, 0) < (int) $item->required_minutes * 60) return false;
+        }
+
+        return true;
+    }
+
+    public function canAccessTest(User $user, TrainingTest $test): bool
+    {
+        if ($this->isAdmin($user)) return true;
+        if (!$test->isPublished()) return false;
+        $course = $test->course;
+        if (!$course || !$course->is_active || !$this->isUnlocked($user, $course)) return false;
+        if (!in_array($test->placement_type, ['module', 'resource', 'final'], true)) return false;
+        if ($test->placement_type === 'module' && (int) $course->trainingTest?->id !== (int) $test->id) return false;
+
+        if ($test->isResourcePlaced()) {
+            $resource = $test->resource;
+            return $resource && (int) $resource->course_id === (int) $course->id
+                && $this->isResourceUnlocked($user, $resource);
+        }
+
+        if ($test->isFinal()) {
+            $courses = TrainingCourse::query()->where('is_active', true)
+                ->with(['subsections', 'trainingTest'])->get();
+            foreach ($courses as $item) {
+                if (!$this->courseAccessible($user, $item)) continue;
+                $passed = (bool) TrainingProgress::query()
+                    ->where('user_id', $user->id)->where('course_id', $item->id)
+                    ->where('scope_key', 'course')->value('test_passed');
+                if (!$this->isCourseCompleted($item, $this->courseSeconds($user, $item), $passed)) return false;
+            }
+        }
+
+        return true;
     }
 
     private function progressRows(User $user, EloquentCollection $courses): Collection
@@ -284,10 +382,10 @@ class TrainingController extends Controller
             ->groupBy('course_id');
     }
 
-    private function isCourseCompleted(TrainingCourse $course, int $seconds, bool $testPassed): bool
+    public function isCourseCompleted(TrainingCourse $course, int $seconds, bool $testPassed): bool
     {
         $timeComplete = $seconds >= (int) $course->estimated_minutes * 60;
-        return $timeComplete && ($course->trainingTest === null || $testPassed);
+        return $timeComplete && (!($course->trainingTest?->isPublished() ?? false) || $testPassed);
     }
 
     private function serializeCourse(
@@ -302,27 +400,37 @@ class TrainingController extends Controller
     ): array {
         $test = $course->trainingTest;
         $completed = $this->isCourseCompleted($course, $seconds, $testPassed);
+        $progressRows = $progressRows ?? $user->trainingProgress()->where('course_id', $course->id)->get();
+        $placedTests = TrainingTest::query()->where('course_id', $course->id)->where('placement_type', 'resource')
+            ->when(!$isAdmin, fn ($query) => $query->where('is_published', true))
+            ->with('questions')->orderBy('sort_order')->orderBy('id')->get()->groupBy('resource_id');
+        foreach ($course->resources as $resource) $resource->setRelation('course', $course);
+        foreach ($course->subsections as $section) {
+            $section->setRelation('course', $course);
+            foreach ($section->resources as $resource) {
+                $resource->setRelation('course', $course)->setRelation('subsection', $section);
+            }
+        }
 
         // Module-level resources (top-level, not inside a section).
         $moduleResources = $course->resources;
         $resources = $unlocked
-            ? $moduleResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $isAdmin))->values()
+            ? $moduleResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $progressRows, $placedTests->get($resource->id, collect())))->values()
             : collect();
 
         $sections = collect();
 
         if ($withSections && $unlocked) {
             $sectionProgress = $progressRows ?? $user->trainingProgress()->where('course_id', $course->id)->get();
-            // Filter sections by the learner's selected role (#3/#4). $accessible is null when there
-            // is no restriction (admin / no role picked), so every active section is kept.
+            // Only admins bypass section role assignments.
             $accessible = $this->accessibleSectionIds($user);
             $sections = $course->subsections
                 ->where('is_active', true)
                 ->when($accessible !== null, fn ($collection) => $collection->filter(
-                    fn (TrainingSubsection $section): bool => in_array($section->id, $accessible, true)
+                    fn (TrainingSubsection $section): bool => in_array((int) $section->id, $accessible, true)
                 ))
                 ->values()
-                ->map(function (TrainingSubsection $section) use ($sectionProgress, $user, $isAdmin): array {
+                ->map(function (TrainingSubsection $section) use ($sectionProgress, $user, $progressRows, $placedTests): array {
                     $secondsInSection = (int) $sectionProgress
                         ->where('subsection_id', $section->id)
                         ->sum('seconds_spent');
@@ -337,7 +445,7 @@ class TrainingController extends Controller
                         'estimatedMinutes' => (int) $section->estimated_minutes,
                         'progressSeconds' => $secondsInSection,
                         'isCompleted' => $secondsInSection >= (int) $section->estimated_minutes * 60,
-                        'resources' => $sectionResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $isAdmin))->values(),
+                        'resources' => $sectionResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $progressRows, $placedTests->get($resource->id, collect())))->values(),
                     ];
                 });
         }
@@ -355,7 +463,7 @@ class TrainingController extends Controller
             'sortOrder' => (int) $course->sort_order,
             'progressSeconds' => $seconds,
             'timeCompleted' => $seconds >= (int) $course->estimated_minutes * 60,
-            'testRequired' => $test !== null,
+            'testRequired' => $test?->isPublished() ?? false,
             'testPassed' => $testPassed,
             'isUnlocked' => $unlocked,
             'isCompleted' => $completed,
@@ -368,32 +476,31 @@ class TrainingController extends Controller
 
         if ($withSections && $unlocked) {
             // Module-level knowledge check (gates completion) — shown for learners and admins.
-            if ($test) {
-                $data['test'] = $this->serializeTest($test);
+            if ($test && ($isAdmin || $test->isPublished())) {
+                $data['test'] = $this->serializeTest($test, $user);
             }
             // Capstone test that appears only after every module is complete.
-            if ($course->finalTest) {
-                $data['finalTest'] = $this->serializeTest($course->finalTest);
+            if ($course->finalTest && ($isAdmin || $course->finalTest->isPublished())) {
+                $data['finalTest'] = $this->serializeTest($course->finalTest, $user);
             }
         }
 
         return $data;
     }
 
-    private function serializeResource(TrainingResource $resource, User $user, bool $isAdmin): array
+    private function serializeResource(TrainingResource $resource, User $user, Collection $progressRows, Collection $tests): array
     {
+        $unlocked = $this->isResourceUnlocked($user, $resource, null, $progressRows);
         $url = $resource->file_path ? '/storage/'.$resource->file_path : $resource->url;
         $requiredMinutes = (int) ($resource->required_minutes ?? 0);
-        $seconds = $this->resourceSeconds($user, $resource);
+        $seconds = (int) $progressRows->where('resource_id', $resource->id)->sum('seconds_spent');
         $completed = $requiredMinutes <= 0 || $seconds >= $requiredMinutes * 60;
         // Resource-level tests placed after this specific resource.
-        $placedTests = TrainingTest::query()
-            ->where('resource_id', $resource->id)
-            ->where('placement_type', 'resource')
-            ->with('questions')
-            ->orderBy('sort_order')
-            ->get()
-            ->map(fn (TrainingTest $test): array => $this->serializeTest($test))
+        $placedTests = $tests
+            ->map(function (TrainingTest $test) use ($resource, $user): array {
+                $test->setRelation('course', $resource->course)->setRelation('resource', $resource);
+                return $this->serializeTest($test, $user);
+            })
             ->values();
 
         return [
@@ -401,41 +508,25 @@ class TrainingController extends Controller
             'type' => $resource->type,
             'source' => $resource->source ?: ($resource->file_path ? 'upload' : 'url'),
             'title' => $resource->title,
-            'url' => $url,
-            'publicUrl' => $resource->file_path ? $resource->public_url : $resource->url,
-            'file_path' => $resource->file_path,
+            'url' => $unlocked ? $url : null,
+            'publicUrl' => $unlocked ? ($resource->file_path ? $resource->public_url : $resource->url) : null,
+            'file_path' => $unlocked ? $resource->file_path : null,
             'durationMinutes' => $resource->duration_minutes,
             'requiredMinutes' => $requiredMinutes,
             'progressSeconds' => $seconds,
             'isCompleted' => $completed,
             // Gating is per-section (and per module-level group): the first item in the group is
             // unlocked; later items unlock only after the previous item in the same group is done.
-            'isUnlocked' => $this->isResourceUnlocked($user, $resource),
+            'isUnlocked' => $unlocked,
             'sortOrder' => (int) $resource->sort_order,
             'mimeType' => $resource->mime_type,
-            'metadata' => $resource->metadata,
+            'metadata' => $unlocked ? $resource->metadata : null,
             'tests' => $placedTests,
         ];
     }
 
-    private function serializeTest(TrainingTest $test): array
+    private function serializeTest(TrainingTest $test, User $user): array
     {
-        return [
-            'id' => $test->id,
-            'courseId' => (int) $test->course_id,
-            'placementType' => $test->placement_type,
-            'resourceId' => $test->resource_id,
-            'title' => $test->title,
-            'description' => $test->description,
-            'passPercentage' => (int) $test->pass_percentage,
-            'questions' => $test->questions->map(fn ($question): array => [
-                'id' => $question->id,
-                'question' => $question->question,
-                'questionType' => $question->question_type,
-                'options' => $question->options,
-                'points' => (int) $question->points,
-                'sortOrder' => (int) $question->sort_order,
-            ])->values(),
-        ];
+        return $test->learnerData($this->canAccessTest($user, $test));
     }
 }

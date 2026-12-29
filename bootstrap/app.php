@@ -31,6 +31,10 @@ $app = Application::configure(basePath: dirname(__DIR__))
 
 // The production environment file lives outside the web root (in the site directory
 // above public_html) so APP_KEY and database credentials are never served to visitors.
-$app->useEnvironmentPath(dirname(__DIR__, 2));
+// Keep the existing Hostinger location when present, while allowing a normal
+// project-local .env for development. Tests override this path before booting.
+if (is_file(dirname(__DIR__, 2).'/.env')) {
+    $app->useEnvironmentPath(dirname(__DIR__, 2));
+}
 
 return $app;

@@ -37,7 +37,8 @@ class ProgressController extends Controller
         $user = $request->user();
         $isAdmin = $user->role === 'admin';
         $course = TrainingCourse::where('slug', $data['course_slug'])->where('is_active', true)->firstOrFail();
-        if (!$isAdmin && !$this->trainingController->isUnlocked($user, $course)) {
+        if (!$isAdmin && (!$this->trainingController->courseAccessible($user, $course)
+            || !$this->trainingController->isUnlocked($user, $course))) {
             return response()->json(['message' => 'This training is locked.'], 403);
         }
 
@@ -45,12 +46,25 @@ class ProgressController extends Controller
         if (!empty($data['subsection_slug'])) {
             $section = $course->subsections()->where('slug', $data['subsection_slug'])->where('is_active', true)->first();
             if (!$section) return response()->json(['message' => 'Training section not found.'], 404);
+            if (!$isAdmin && !$this->trainingController->sectionAccessible($user, $section)) {
+                return response()->json(['message' => 'This section is not available for your role.'], 403);
+            }
         }
 
         $resource = null;
         if (!empty($data['resource_id'])) {
             $resource = TrainingResource::where('id', $data['resource_id'])->where('course_id', $course->id)->first();
             if (!$resource) return response()->json(['message' => 'Training resource not found.'], 404);
+            if ($section && (int) $resource->subsection_id !== (int) $section->id) {
+                return response()->json(['message' => 'This resource does not belong to the selected section.'], 422);
+            }
+            if ($resource->subsection_id) {
+                $section = $course->subsections()->whereKey($resource->subsection_id)->where('is_active', true)->first();
+                if (!$section) return response()->json(['message' => 'Training section not found.'], 404);
+                if (!$isAdmin && !$this->trainingController->sectionAccessible($user, $section)) {
+                    return response()->json(['message' => 'This section is not available for your role.'], 403);
+                }
+            }
             // Enforce the per-resource sequence for learners (admins bypass).
             if (!$isAdmin) {
                 // Per-section gating: a resource unlocks only after the previous one in its
@@ -68,10 +82,13 @@ class ProgressController extends Controller
         $creditedSeconds = 0;
         $now = now();
 
-        DB::transaction(function () use ($user, $course, $section, $resource, $scopeKey, $data, $isAdmin, $now, &$creditedSeconds): void {
+        DB::transaction(function () use ($user, $course, $section, $resource, $scopeKey, $data, &$now, &$creditedSeconds): void {
+            // Serialize credits for one learner across tabs, resources, and modules.
+            // A second overlapping request cannot credit the same elapsed interval.
+            User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+            $now = now();
             $lastActivity = TrainingProgress::query()
                 ->where('user_id', $user->id)
-                ->where('course_id', $course->id)
                 ->max('last_activity_at');
             $elapsed = $lastActivity
                 ? max(0, min(120, $now->timestamp - strtotime((string) $lastActivity)))
@@ -83,7 +100,14 @@ class ProgressController extends Controller
                 ['subsection_id' => $section?->id, 'resource_id' => $resource?->id, 'seconds_spent' => 0],
             );
             if ($creditedSeconds > 0) $row->increment('seconds_spent', $creditedSeconds);
-            $row->forceFill(['last_activity_at' => $now])->save();
+            $activity = ['last_activity_at' => $now];
+            // Older PDF heartbeats stored the resource without its section. Associate
+            // that existing row only when this authenticated resource is used again;
+            // keep its earned seconds and completion timestamp intact.
+            if ($resource && $section && $row->subsection_id === null) {
+                $activity['subsection_id'] = $section->id;
+            }
+            $row->forceFill($activity)->save();
 
             // Mark the resource complete once its required time is met.
             if ($resource) {
@@ -113,11 +137,9 @@ class ProgressController extends Controller
                 ['user_id' => $user->id, 'course_id' => $course->id, 'scope_key' => 'course'],
                 ['subsection_id' => null, 'resource_id' => null, 'seconds_spent' => 0],
             );
-            $hasTest = $course->trainingTest()->exists();
-            $isCompleted = $courseSeconds >= (int) $course->estimated_minutes * 60
-                && (!$hasTest || (bool) $courseRow->test_passed);
+            $isCompleted = $this->trainingController->isCourseCompleted($course, $courseSeconds, (bool) $courseRow->test_passed);
             $courseRow->forceFill([
-                'completed_at' => $isCompleted ? ($courseRow->completed_at ?: $now) : null,
+                'completed_at' => $isCompleted ? ($courseRow->completed_at ?: $now) : $courseRow->completed_at,
                 'last_activity_at' => $now,
             ])->save();
 
@@ -143,8 +165,7 @@ class ProgressController extends Controller
         $totalSeconds = (int) TrainingProgress::query()->where('user_id', $user->id)->sum('seconds_spent');
         $testPassed = (bool) TrainingProgress::query()
             ->where('user_id', $user->id)->where('course_id', $course->id)->where('scope_key', 'course')->value('test_passed');
-        $hasTest = $course->trainingTest()->exists();
-        $courseCompleted = $courseSeconds >= (int) $course->estimated_minutes * 60 && (!$hasTest || $testPassed);
+        $courseCompleted = $this->trainingController->isCourseCompleted($course, $courseSeconds, $testPassed);
         PortalApplication::where('user_id', $user->id)->update(['total_training_seconds' => $totalSeconds]);
 
         return response()->json([

@@ -1,0 +1,172 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\TrainingCourse;
+use App\Models\TrainingResource;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\ValidationException;
+
+/** Reads only the PDF/video resources explicitly selected by an administrator. */
+class TrainingGenerationSource
+{
+    public function __construct(private readonly PdfTextExtractor $pdfExtractor)
+    {
+    }
+
+    /**
+     * @param list<int> $resourceIds
+     * @param list<array{resource_id:int,text:string}> $videoTranscripts
+     * @return list<array{resource_id:int,type:string,title:string,text:string}>
+     */
+    public function collect(TrainingCourse $module, array $resourceIds, array $videoTranscripts = []): array
+    {
+        $resources = $module->allResources()->whereIn('id', $resourceIds)->get()->keyBy('id');
+        if ($resourceIds === [] || $resources->count() !== count($resourceIds)) {
+            $this->invalid('source_resource_ids', 'Choose PDF or video resources that belong to this module.');
+        }
+
+        $transcripts = [];
+        foreach ($videoTranscripts as $index => $transcript) {
+            $resourceId = (int) $transcript['resource_id'];
+            $resource = $resources->get($resourceId);
+            if (! $resource || $resource->type !== 'video' || isset($transcripts[$resourceId])) {
+                $this->invalid('video_transcripts.'.$index.'.resource_id', 'Each transcript must belong to a different selected video.');
+            }
+            $transcripts[$resourceId] = $this->captionText($transcript['text']);
+        }
+
+        $sources = [];
+        $totalCharacters = 0;
+        $maxCharacters = max(1000, min(120000, (int) config('services.openai.max_source_characters', 60000)));
+
+        // Retain the administrator's order. Never append module text, titles, or old questions.
+        foreach ($resourceIds as $resourceId) {
+            /** @var TrainingResource $resource */
+            $resource = $resources->get($resourceId);
+            if (! in_array($resource->type, ['pdf', 'video'], true)) {
+                $this->invalid('source_resource_ids', 'Only PDFs and videos can be used to generate a test.');
+            }
+
+            if ($resource->type === 'pdf') {
+                $text = $this->pdfText($resource);
+            } else {
+                $text = $transcripts[$resourceId] ?? '';
+                if ($text === '') {
+                    $this->invalid('video_transcripts', 'Add the actual transcript or captions for “'.$resource->title.'”. A video URL or title does not contain the lesson content.');
+                }
+            }
+
+            $text = $this->normalizeText($text);
+            // Exclude URLs when deciding whether there is useful lesson text.
+            $readableText = preg_replace('~https?://\S+~iu', '', $text) ?? '';
+            preg_match_all('/[\p{L}\p{N}]+/u', $readableText, $words);
+            if (mb_strlen($readableText) < 60 || count($words[0] ?? []) < 8) {
+                $this->invalid('source_resource_ids', '“'.$resource->title.'” does not contain enough readable lesson text. For a scanned PDF, upload a searchable PDF after OCR; for a video, provide its transcript.');
+            }
+
+            $totalCharacters += mb_strlen($text);
+            if ($totalCharacters > $maxCharacters) {
+                $this->invalid('source_resource_ids', 'The selected source text is too long for one generation. Choose fewer resources or upload a shorter PDF/transcript (maximum '.$maxCharacters.' characters).');
+            }
+
+            $sources[] = [
+                'resource_id' => (int) $resource->id,
+                'type' => $resource->type,
+                'title' => (string) $resource->title,
+                'text' => $text,
+            ];
+        }
+
+        return $sources;
+    }
+
+    private function pdfText(TrainingResource $resource): string
+    {
+        $path = (string) $resource->file_path;
+        // file_path is read from the owned DB record, never supplied by this request.
+        // Support both current training/{id}/ and legacy training/{slug}/ uploads.
+        if ($path === '') {
+            $this->invalid('source_resource_ids', 'Upload “'.$resource->title.'” as a PDF resource first. External PDF links are not downloaded for AI generation.');
+        }
+        if (! str_starts_with($path, 'training/') || preg_match('~(?:^|/)\.\.(?:/|$)|[\\\\\x00]|://~', $path)) {
+            $this->invalid('source_resource_ids', 'The selected PDF has an invalid storage path. Upload the document again.');
+        }
+
+        $maxBytes = max(1024, min(PdfTextExtractor::MAX_FILE_BYTES, (int) config('services.openai.max_pdf_bytes', PdfTextExtractor::MAX_FILE_BYTES)));
+        $stream = null;
+        try {
+            $disk = Storage::disk('public');
+            if (! $disk->exists($path)) {
+                $this->invalid('source_resource_ids', 'The file for “'.$resource->title.'” is missing. Upload the PDF again.');
+            }
+            if ($disk->size($path) > $maxBytes) {
+                $this->invalid('source_resource_ids', '“'.$resource->title.'” is too large for text extraction. Use a PDF smaller than '.round($maxBytes / 1048576, 1).' MB.');
+            }
+            $stream = $disk->readStream($path);
+            if (! is_resource($stream)) {
+                $this->invalid('source_resource_ids', 'The selected PDF could not be read from storage.');
+            }
+            $bytes = stream_get_contents($stream, $maxBytes + 1);
+        } catch (ValidationException $exception) {
+            throw $exception;
+        } catch (\Throwable $exception) {
+            $this->invalid('source_resource_ids', 'The selected PDF could not be read from storage. Check that the file is still available.');
+        } finally {
+            if (is_resource($stream)) fclose($stream);
+        }
+
+        if (! is_string($bytes) || strlen($bytes) > $maxBytes || ! str_starts_with($bytes, '%PDF-')) {
+            $this->invalid('source_resource_ids', 'The selected file is not a readable PDF within the extraction size limit.');
+        }
+
+        try {
+            return $this->pdfExtractor->extractOrFail($bytes);
+        } catch (\RuntimeException $exception) {
+            $this->invalid('source_resource_ids', '“'.$resource->title.'”: '.$exception->getMessage());
+        }
+    }
+
+    /** Accept plain text, WebVTT, or SRT; discard caption markup, timing, and cue IDs. */
+    private function captionText(string $text): string
+    {
+        $text = ltrim(str_replace(["\r\n", "\r"], "\n", $text), "\xEF\xBB\xBF");
+        if (! str_contains($text, '-->') && ! str_starts_with($text, 'WEBVTT')) {
+            return $this->normalizeText($text);
+        }
+
+        $lines = [];
+        foreach (preg_split('/\n\s*\n/u', $text) ?: [] as $block) {
+            $block = trim($block);
+            if ($block === '' || preg_match('/^(WEBVTT|NOTE|STYLE|REGION)(?:\s|$)/u', $block)) continue;
+            $cue = preg_split('/\n/u', $block) ?: [];
+            $timeIndex = null;
+            foreach ($cue as $index => $line) {
+                if (str_contains($line, '-->')) {
+                    $timeIndex = $index;
+                    break;
+                }
+            }
+            if ($timeIndex === null) continue;
+            $caption = $this->normalizeText(implode(' ', array_slice($cue, $timeIndex + 1)), true);
+            if ($caption !== '' && end($lines) !== $caption) $lines[] = $caption;
+        }
+
+        return implode(' ', $lines);
+    }
+
+    private function normalizeText(string $text, bool $captionMarkup = false): string
+    {
+        if (! mb_check_encoding($text, 'UTF-8')) {
+            $this->invalid('source_resource_ids', 'The source text could not be decoded. Use a searchable PDF or a UTF-8 transcript.');
+        }
+        if ($captionMarkup) $text = html_entity_decode(strip_tags($text), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $text = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', '', $text) ?? '';
+        return trim(preg_replace('/\s+/u', ' ', $text) ?? '');
+    }
+
+    private function invalid(string $field, string $message): never
+    {
+        throw ValidationException::withMessages([$field => [$message]]);
+    }
+}

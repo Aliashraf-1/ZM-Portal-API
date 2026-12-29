@@ -27,13 +27,8 @@ final class DatePoint extends \DateTimeImmutable
             $clock = Clock::get();
 
             // copying the clock's date into $this goes through its local time, which is ambiguous during the DST fall-back hour
-            if ('' !== $datetime && $clock instanceof NativeClock) {
-                parent::__construct($datetime, $timezone ??= $clock->getTimezone());
-
-                // the current time is read in the timezone passed to the constructor, not in the one found in $datetime
-                if ($timezone->getName() !== $this->getTimezone()->getName()) {
-                    parent::__construct($datetime, $this->getTimezone());
-                }
+            if ('now' === $datetime && $clock instanceof NativeClock) {
+                parent::__construct('now', $timezone ?? $clock->now()->getTimezone());
 
                 return;
             }
@@ -48,8 +43,17 @@ final class DatePoint extends \DateTimeImmutable
                 $now = static::createFromInterface($now);
             }
 
-            $builtInDate = new parent($datetime, $timezone ?? $now->getTimezone());
-            $timezone = $builtInDate->getTimezone();
+            if (\PHP_VERSION_ID < 80300) {
+                try {
+                    $builtInDate = new parent($datetime, $timezone ?? $now->getTimezone());
+                    $timezone = $builtInDate->getTimezone();
+                } catch (\Exception $e) {
+                    throw new \DateMalformedStringException($e->getMessage(), $e->getCode(), $e);
+                }
+            } else {
+                $builtInDate = new parent($datetime, $timezone ?? $now->getTimezone());
+                $timezone = $builtInDate->getTimezone();
+            }
 
             $parsed = date_parse($datetime);
 
@@ -106,16 +110,30 @@ final class DatePoint extends \DateTimeImmutable
 
     public static function createFromTimestamp(int|float $timestamp): static
     {
-        return parent::createFromTimestamp($timestamp);
+        if (\PHP_VERSION_ID >= 80400) {
+            return parent::createFromTimestamp($timestamp);
+        }
+
+        if (\is_int($timestamp) || !$ms = (int) $timestamp - $timestamp) {
+            return static::createFromFormat('U', (string) $timestamp);
+        }
+
+        if (!is_finite($timestamp) || \PHP_INT_MAX + 1.0 <= $timestamp || \PHP_INT_MIN > $timestamp) {
+            throw new \DateRangeError(\sprintf('DateTimeImmutable::createFromTimestamp(): Argument #1 ($timestamp) must be a finite number between %s and %s.999999, %s given', \PHP_INT_MIN, \PHP_INT_MAX, $timestamp));
+        }
+
+        if ($timestamp < 0) {
+            $timestamp = (int) $timestamp - 2.0 + $ms;
+        }
+
+        return static::createFromFormat('U.u', \sprintf('%.6F', $timestamp));
     }
 
-    #[\NoDiscard('as DatePoint is immutable')]
     public function add(\DateInterval $interval): static
     {
         return parent::add($interval);
     }
 
-    #[\NoDiscard('as DatePoint is immutable')]
     public function sub(\DateInterval $interval): static
     {
         return parent::sub($interval);
@@ -124,37 +142,35 @@ final class DatePoint extends \DateTimeImmutable
     /**
      * @throws \DateMalformedStringException When $modifier is invalid
      */
-    #[\NoDiscard('as DatePoint is immutable')]
     public function modify(string $modifier): static
     {
+        if (\PHP_VERSION_ID < 80300) {
+            return @parent::modify($modifier) ?: throw new \DateMalformedStringException(error_get_last()['message'] ?? \sprintf('Invalid modifier: "%s".', $modifier));
+        }
+
         return parent::modify($modifier);
     }
 
-    #[\NoDiscard('as DatePoint is immutable')]
     public function setTimestamp(int $value): static
     {
         return parent::setTimestamp($value);
     }
 
-    #[\NoDiscard('as DatePoint is immutable')]
     public function setDate(int $year, int $month, int $day): static
     {
         return parent::setDate($year, $month, $day);
     }
 
-    #[\NoDiscard('as DatePoint is immutable')]
     public function setISODate(int $year, int $week, int $day = 1): static
     {
         return parent::setISODate($year, $week, $day);
     }
 
-    #[\NoDiscard('as DatePoint is immutable')]
     public function setTime(int $hour, int $minute, int $second = 0, int $microsecond = 0): static
     {
         return parent::setTime($hour, $minute, $second, $microsecond);
     }
 
-    #[\NoDiscard('as DatePoint is immutable')]
     public function setTimezone(\DateTimeZone $timezone): static
     {
         return parent::setTimezone($timezone);
@@ -165,13 +181,25 @@ final class DatePoint extends \DateTimeImmutable
         return parent::getTimezone() ?: throw new \DateInvalidTimeZoneException('The DatePoint object has no timezone.');
     }
 
-    #[\NoDiscard('as DatePoint is immutable')]
     public function setMicrosecond(int $microsecond): static
     {
         if ($microsecond < 0 || $microsecond > 999999) {
             throw new \DateRangeError('DatePoint::setMicrosecond(): Argument #1 ($microsecond) must be between 0 and 999999, '.$microsecond.' given');
         }
 
+        if (\PHP_VERSION_ID < 80400) {
+            return $this->setTime(...explode('.', $this->format('H.i.s.'.$microsecond)));
+        }
+
         return parent::setMicrosecond($microsecond);
+    }
+
+    public function getMicrosecond(): int
+    {
+        if (\PHP_VERSION_ID >= 80400) {
+            return parent::getMicrosecond();
+        }
+
+        return $this->format('u');
     }
 }

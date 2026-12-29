@@ -414,10 +414,7 @@ abstract class AbstractString implements \Stringable, \JsonSerializable
 
     abstract public function length(): int;
 
-    /**
-     * @param string|null $regexp A pattern matching the parts to convert, or null to convert the whole string
-     */
-    abstract public function lower(/* ?string $regexp = null */): static;
+    abstract public function lower(): static;
 
     /**
      * Matches the string using a regular expression.
@@ -450,9 +447,6 @@ abstract class AbstractString implements \Stringable, \JsonSerializable
 
     abstract public function replace(string $from, string $to): static;
 
-    /**
-     * @param-immediately-invoked-callable $to
-     */
     abstract public function replaceMatches(string $fromRegexp, string|callable $to): static;
 
     abstract public function reverse(): static;
@@ -531,11 +525,7 @@ abstract class AbstractString implements \Stringable, \JsonSerializable
         return false;
     }
 
-    /**
-     * @param string|null $regexp A pattern matching the parts to convert, or null to convert the whole string;
-     *                            when set, every match is converted and $allWords is ignored
-     */
-    abstract public function title(bool $allWords = false /* , ?string $regexp = null */): static;
+    abstract public function title(bool $allWords = false): static;
 
     public function toByteString(?string $toEncoding = null): ByteString
     {
@@ -685,10 +675,7 @@ abstract class AbstractString implements \Stringable, \JsonSerializable
         return $ellipsisLength ? $str->trimEnd()->append($ellipsis) : $str;
     }
 
-    /**
-     * @param string|null $regexp A pattern matching the parts to convert, or null to convert the whole string
-     */
-    abstract public function upper(/* ?string $regexp = null */): static;
+    abstract public function upper(): static;
 
     /**
      * Returns the printable length on a terminal.
@@ -745,7 +732,34 @@ abstract class AbstractString implements \Stringable, \JsonSerializable
 
     public function __serialize(): array
     {
-        return ['string' => $this->string];
+        if (self::class === (new \ReflectionMethod($this, '__sleep'))->class || self::class !== (new \ReflectionMethod($this, '__serialize'))->class) {
+            return ['string' => $this->string];
+        }
+
+        trigger_deprecation('symfony/string', '7.4', 'Implementing "%s::__sleep()" is deprecated, use "__serialize()" instead.', get_debug_type($this));
+
+        $data = [];
+        foreach ($this->__sleep() as $key) {
+            try {
+                if (($r = new \ReflectionProperty($this, $key))->isInitialized($this)) {
+                    $data[$key] = $r->getValue($this);
+                }
+            } catch (\ReflectionException) {
+                $data[$key] = $this->$key;
+            }
+        }
+
+        return $data;
+    }
+
+    /**
+     * @deprecated since Symfony 7.4, will be replaced by `__unserialize()` in 8.0
+     */
+    public function __sleep(): array
+    {
+        trigger_deprecation('symfony/string', '7.4', 'Calling "%s::__sleep()" is deprecated, use "__serialize()" instead.', get_debug_type($this));
+
+        return ['string'];
     }
 
     public function __clone()

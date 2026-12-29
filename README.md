@@ -1,80 +1,70 @@
 # Zameen Dost Portal API
 
-Laravel 12 API for Zameen Dost's training portal. The backend serves authentication, learner training/progress, admin course editing, media uploads, module assessments, and the existing application/quiz endpoints.
+Laravel 12 API for authentication, training, roles, media, assessments, progress and applications.
 
-## Requirements
+**Release: `2026-12-29-lms-reliability`.** The matching frontend is maintained in the separate frontend repository. Follow [the release deployment checklist](docs/LMS_RELIABILITY_DEPLOYMENT.md) for the existing Hostinger installation.
 
-- PHP **8.4.1 or newer** (the `composer.json` constraint is `^8.4.1`); select PHP 8.4 on the hosting account.
-- Composer 2.
-- MySQL or MariaDB with InnoDB and JSON-column support.
-- PHP extensions required by Laravel, including PDO MySQL, OpenSSL, Mbstring, Tokenizer, XML, Ctype, JSON, and Fileinfo.
+## Existing installation: preserve its data
 
-## Fresh local installation
+This release adds no database migrations and requires no seeding, database reset, question replacement or historical regrading. Preserve the existing database, uploaded files, environment file and application key. Install the approved code and its matching dependencies, then run the read-only readiness check.
 
-From this repository's directory:
+Do not use old fresh-install instructions on the live database. In particular, do not run migration refresh/reset commands, blanket old migrations, seeders, schema imports or application-key generation as part of this update. A missing schema item needs a separate, reviewed additive repair based on the actual database inventory.
+
+## Runtime requirements
+
+- PHP **8.2 or newer**, with the extensions required by the committed Composer lock file. Check the actual hosting runtime with `composer check-platform-reqs --no-dev`.
+- Composer 2 when installing dependencies on the host.
+- The existing MySQL/MariaDB database and its existing configuration.
+- Writable Laravel `storage/` and `bootstrap/cache/`, with existing uploads preserved.
+
+`composer.lock` fixes the release dependency versions. The repository retains a matching production `vendor/` tree for the existing hosting workflow. Use `composer install --no-dev --prefer-dist --optimize-autoloader` when Composer is available; do not use `composer update` during deployment or mix dependencies from different releases.
+
+The `composer setup` script is now limited to package discovery, storage-link creation and the readiness check. It does not create an application key, migrate, seed or repair the database. The detailed checklist gives the explicit steps so an existing storage link can be inspected before any link command.
+
+## Configuration and readiness
+
+Keep the environment file in its current location. The bootstrap prefers the existing parent-directory `.env` used by Hostinger when present, and otherwise supports the project-local `.env`. Do not copy an example file over either location.
+
+For this installation, the backend URL is `https://api.zameendost.online` and the frontend URL is `https://zameendost.online`. Preserve the existing database connection and `APP_KEY`; keep `APP_ENV=production` and `APP_DEBUG=false`.
 
 ```sh
-cp .env.example .env
+php artisan portal:health
+```
+
+The command checks PHP, the application-key presence, the PDF parser, database connectivity, required schema and upload-directory readiness. It prints missing schema items and sends no AI request. It returns a nonzero exit code when a required check fails.
+
+`GET /api/health` provides a limited public readiness response: HTTP 200 with `status: "ok"`, or HTTP 503 with `status: "unavailable"`, plus the release marker. It does not expose database details, filesystem paths or credentials. Readiness checks do not repair the installation.
+
+## Assessments and AI generation
+
+- Module and final tests use the latest published test. New AI tests start as drafts; an administrator reviews and explicitly publishes them. Creating a draft leaves the current published test active.
+- Existing tests, questions, attempts and earned pass flags are preserved. Historical review uses saved attempt snapshots; it does not regrade against current questions.
+- One-time answer locking begins after the first submitted attempt. Answers can be changed before that submission.
+- AI generation reads the actual selected uploaded PDFs, or the transcript/captions supplied for each selected video. A title, external PDF URL or video URL alone is not lesson content.
+- Scanned PDFs require OCR to produce searchable text before generation. Plain text, SRT and WebVTT video transcripts are accepted. Automated video transcription is not included in this release.
+
+Existing applicant quizzes use a separate legacy schema. Prepared quizzes remain available, but reading a quiz no longer creates questions from module text and the legacy regeneration endpoint no longer replaces saved questions. If no prepared applicant quiz exists, the applicant can apply without a test; the new training-test editor is the supported PDF/video generation workflow. No quiz IDs or historical application records are migrated.
+
+Set the optional provider configuration only on the backend. The exact environment variables, defaults and troubleshooting steps are in [the deployment checklist](docs/LMS_RELIABILITY_DEPLOYMENT.md#ai-generation-configuration).
+
+## Development verification
+
+Run these checks in a disposable development or CI checkout, not against the live database:
+
+```sh
 composer install
+php vendor/bin/phpunit
 ```
 
-Create the MySQL database named in `DB_DATABASE` (the example uses `zameen_dost_portal`), then edit `.env` with the local database host, port, username, and password. Also set `APP_URL` and `FRONTEND_URL` to the local backend and frontend origins.
-
-Set a strong, unique `ADMIN_PASSWORD` before seeding. There is deliberately no shipped default password. If it is left empty, the first admin receives a random password that is not printed or recoverable; reset it by setting `ADMIN_PASSWORD` and running the seeder command below. The seeder only changes an existing admin password when `ADMIN_PASSWORD` is explicitly configured. To intentionally set or reset it, update that environment value and run `php artisan db:seed --class=DefaultAdminSeeder --force`.
-
-```sh
-php artisan key:generate
-php artisan migrate --seed
-php artisan storage:link
-php artisan serve
-```
-
-The API will be available at `http://127.0.0.1:8000`. The database seeder creates the configured administrator and the five starter training modules. For a local setup, the Laravel development server is sufficient; production must serve the `public/` directory through a supported web server.
-
-## XAMPP / phpMyAdmin database setup
-
-Choose **one** schema path for a new, empty database:
-
-1. **Laravel migrations (recommended):** create the database with `database/create_database.sql`, configure `.env`, then run `php artisan migrate --seed`.
-2. **SQL-only import:** import `database/xampp_schema.sql` into phpMyAdmin. It creates the full current schema and records the matching migrations as applied. Configure `.env`, set `ADMIN_PASSWORD`, then run `php artisan db:seed` to add the admin and starter courses.
-
-Do not import `xampp_schema.sql` over an existing installation. Back up populated databases and apply schema changes with `php artisan migrate --force` instead.
-
-## Production bootstrap and updates
-
-1. Point the site's document root at this repository's `public/` directory; do not expose the repository root, `.env`, or `vendor/` over HTTP.
-2. Configure the hosting account for PHP 8.4 and create an empty MySQL/MariaDB database and restricted database user.
-3. Create `.env` from `.env.example`. Set a private `APP_KEY` (`php artisan key:generate` once), `APP_ENV=production`, `APP_DEBUG=false`, the HTTPS `APP_URL`, database credentials, the deployed frontend `FRONTEND_URL`, and the administrator values. Keep `.env` out of source control and preserve `APP_KEY` across releases.
-4. Install dependencies and apply migrations:
-
-   ```sh
-   composer install --no-dev --optimize-autoloader
-   php artisan migrate --seed --force
-   php artisan storage:link
-   php artisan optimize:clear
-   php artisan config:cache
-   ```
-
-   Run the seeder on the initial deployment when the administrator and starter courses should be created. On routine deployments, use `php artisan migrate --force`; do not re-run `db:seed` unless the admin password/reset behavior is intended.
-5. Ensure `storage/` and `bootstrap/cache/` are writable by the PHP/web-server user. Keep uploaded media on persistent storage and verify that the `public/storage` link resolves correctly.
-
-The repository's `.user.ini` sets PHP upload and execution limits for large media uploads. Hosting providers may impose additional limits; the admin interface uses chunked uploads for larger files, but PHP, the web server, and any proxy must still allow the chunk request size.
+The test bootstrap forces SQLite `:memory:` before Laravel starts, rejects a persistent database connection, and blocks unexpected HTTP calls. Its fixture migrations and records exist only in that isolated test database. Do not reuse a production environment file for tests.
 
 ## API outline
 
-All endpoints are under `/api`. Authentication returns a Laravel Sanctum bearer token. Send it as `Authorization: Bearer <token>` and request JSON with `Accept: application/json`.
+Endpoints are under `/api`; protected requests use Laravel Sanctum bearer tokens and `Accept: application/json`.
 
-- `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`
-- Learner: `GET /api/training/courses`, `GET /api/training/courses/{slug}`, `GET /api/training/courses/{slug}/test`, `POST /api/training/courses/{slug}/test/submit`, and `/api/training/progress`
-- Admin: `/api/admin/training-modules` and its sections, resources/uploads, tests, and questions routes. These require an authenticated admin account.
-- Existing application and applicant-quiz routes remain available for compatibility.
+- Authentication: `/auth/register`, `/auth/login`, `/auth/me`, `/auth/select-role`, `/auth/logout`.
+- Learning: `/training/courses`, course detail and module-test routes, `/training/tests/{id}` and submission/locked-answer routes, `/training/progress` and its heartbeat.
+- Administration: `/admin/roles`, `/admin/users`, `/admin/training-modules`, section/resource/test/question routes and saved attempt review.
+- Existing applications and applicant-quiz endpoints remain available.
 
-## Operational checks
-
-```sh
-php artisan migrate:status
-php artisan route:list --path=api
-php artisan about
-```
-
-For production, keep `APP_DEBUG=false`, use HTTPS, restrict database access, back up the database and uploaded media, and check Laravel logs under `storage/logs/` when diagnosing server-side failures.
+Use `php artisan route:list --path=api` for the complete routes in the installed revision. Check Laravel logs privately when diagnosing failures; do not publish environment files or credentials.

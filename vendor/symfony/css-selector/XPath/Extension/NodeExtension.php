@@ -20,7 +20,7 @@ use Symfony\Component\CssSelector\XPath\XPathExpr;
  * XPath expression translator node extension.
  *
  * This component is a port of the Python cssselect library,
- * which is copyright Ian Bicking, @see https://github.com/scrapy/cssselect.
+ * which is copyright Ian Bicking, @see https://github.com/SimonSapin/cssselect.
  *
  * @author Jean-François Simon <jeanfrancois.simon@sensiolabs.com>
  *
@@ -75,7 +75,6 @@ class NodeExtension extends AbstractExtension
             'Class' => $this->translateClass(...),
             'Hash' => $this->translateHash(...),
             'Element' => $this->translateElement(...),
-            'Relation' => $this->translateRelation(...),
         ];
     }
 
@@ -235,27 +234,6 @@ class NodeExtension extends AbstractExtension
         return new XPathExpr('', $element);
     }
 
-    public function translateRelation(Node\RelationNode $node, Translator $translator): XPathExpr
-    {
-        $arguments = $node->getArguments();
-        if (1 === \count($arguments)) {
-            [$combinator, $subSelector] = $arguments[0];
-
-            return $translator->addRelativeCombination($combinator, $node->getSelector(), $subSelector);
-        }
-
-        $conditions = [];
-        foreach ($arguments as [$combinator, $subSelector]) {
-            $relativeXpath = (string) $translator->addRelativeCombination($combinator, new Node\ElementNode(), $subSelector);
-            $conditions[] = substr($relativeXpath, 2, -1);
-        }
-
-        $xpath = $translator->nodeToXPath($node->getSelector());
-        $xpath->addCondition('('.implode(') or (', $conditions).')');
-
-        return $xpath;
-    }
-
     public function getName(): string
     {
         return 'node';
@@ -265,7 +243,7 @@ class NodeExtension extends AbstractExtension
     {
         $ofType = false;
 
-        while ($node instanceof Node\FunctionNode || $node instanceof Node\PseudoNode || $node instanceof Node\ClassNode || $node instanceof Node\HashNode || $node instanceof Node\AttributeNode || $node instanceof Node\NegationNode || $node instanceof Node\MatchingNode || $node instanceof Node\SpecificityAdjustmentNode || $node instanceof Node\RelationNode) {
+        while ($node instanceof Node\FunctionNode || $node instanceof Node\PseudoNode || $node instanceof Node\ClassNode || $node instanceof Node\HashNode || $node instanceof Node\AttributeNode || $node instanceof Node\NegationNode || $node instanceof Node\MatchingNode || $node instanceof Node\SpecificityAdjustmentNode) {
             if ($node instanceof Node\FunctionNode && str_ends_with($node->getName(), '-of-type') || $node instanceof Node\PseudoNode && str_ends_with($node->getIdentifier(), '-of-type')) {
                 $ofType = true;
             } elseif ($node instanceof Node\NegationNode) {
@@ -297,7 +275,7 @@ class NodeExtension extends AbstractExtension
     {
         $nodes = [];
 
-        while ($node instanceof Node\NegationNode || $node instanceof Node\FunctionNode || $node instanceof Node\PseudoNode || $node instanceof Node\ClassNode || $node instanceof Node\HashNode || $node instanceof Node\AttributeNode || $node instanceof Node\MatchingNode || $node instanceof Node\SpecificityAdjustmentNode || $node instanceof Node\RelationNode) {
+        while ($node instanceof Node\NegationNode || $node instanceof Node\FunctionNode || $node instanceof Node\PseudoNode || $node instanceof Node\ClassNode || $node instanceof Node\HashNode || $node instanceof Node\AttributeNode || $node instanceof Node\MatchingNode || $node instanceof Node\SpecificityAdjustmentNode) {
             if (isset($this->elementNodes[$node])) {
                 $node = $this->elementNodes[$node];
                 break;
@@ -326,7 +304,6 @@ class NodeExtension extends AbstractExtension
             $node instanceof Node\NegationNode => new Node\NegationNode($this->withElement($node->getSelector(), $element), $node->getSubSelector()),
             $node instanceof Node\MatchingNode => new Node\MatchingNode($this->withElement($node->selector, $element), $node->arguments),
             $node instanceof Node\SpecificityAdjustmentNode => new Node\SpecificityAdjustmentNode($this->withElement($node->selector, $element), $node->arguments),
-            $node instanceof Node\RelationNode => new Node\RelationNode($this->withElement($node->getSelector(), $element), $node->getArguments()),
             default => $element,
         };
     }
