@@ -2,11 +2,11 @@
 
 Laravel 12 API for authentication, training, roles, media, assessments, progress and applications.
 
-**Release: `2026-12-30-pdf-delivery`.** The matching frontend is maintained in the separate frontend repository. Follow [the release deployment checklist](docs/LMS_RELIABILITY_DEPLOYMENT.md) for the existing Hostinger installation.
+**Release: `2026-12-30-learning-lifecycle`.** The matching frontend is maintained in the separate frontend repository. Follow [the learning lifecycle release checklist](docs/LEARNING_LIFECYCLE_RELEASE.md) for the existing Hostinger installation.
 
 ## Existing installation: preserve its data
 
-This release adds no database migrations and requires no seeding, database reset, question replacement or historical regrading. Preserve the existing database, uploaded files, environment file and application key. Install the approved code and its matching dependencies, then run the read-only readiness check.
+This release adds only the isolated video-progress table and requires no seeding, database reset, question replacement or historical regrading. The production Composer install hook prepares this table if absent; Git-only deployments also prepare it after a successful administrator login or a validated, authorized video-progress request. No unrelated migrations or backfills run. The optional command `php artisan portal:prepare-video-progress` performs the same limited operation. Preserve the existing database, uploaded files, environment file and application key. Install the approved code and its matching dependencies, then run the read-only readiness check.
 
 Do not use old fresh-install instructions on the live database. In particular, do not run migration refresh/reset commands, blanket old migrations, seeders, schema imports or application-key generation as part of this update. A missing schema item needs a separate, reviewed additive repair based on the actual database inventory.
 
@@ -19,7 +19,7 @@ Do not use old fresh-install instructions on the live database. In particular, d
 
 `composer.lock` fixes the release dependency versions. The repository retains a matching production `vendor/` tree for the existing hosting workflow. Use `composer install --no-dev --prefer-dist --optimize-autoloader` when Composer is available; do not use `composer update` during deployment or mix dependencies from different releases.
 
-The `composer setup` script is now limited to package discovery, storage-link creation and the readiness check. It does not create an application key, migrate, seed or repair the database. The detailed checklist gives the explicit steps so an existing storage link can be inspected before any link command.
+The `composer setup` script remains limited to package discovery, storage-link creation and the readiness check. The separate production install hook prepares only the new video table. It never creates a key, seeds, or runs old migrations. The detailed checklist gives the explicit steps so an existing storage link can be inspected before any link command.
 
 ## Configuration and readiness
 
