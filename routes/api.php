@@ -24,15 +24,15 @@ Route::get('/health', function (\App\Services\PortalHealthCheck $health): \Illum
 Route::prefix('auth')->group(function (): void {
     Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:8,1');
     Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
-    Route::get('/training/media/{resourceId}/{tokenId}', [TrainingResourceAccessController::class, 'videoStream'])
-    ->whereNumber('resourceId')->whereNumber('tokenId')->middleware('signed:relative')->name('training.video.stream');
-
-Route::middleware('auth:sanctum')->group(function (): void {
+    Route::middleware('auth:sanctum')->group(function (): void {
         Route::get('/me', [AuthController::class, 'me']);
         Route::post('/select-role', [AuthController::class, 'selectRole']);
         Route::post('/logout', [AuthController::class, 'logout']);
     });
 });
+
+Route::get('/training/media/{resourceId}/{tokenId}', [TrainingResourceAccessController::class, 'videoStream'])
+    ->whereNumber('resourceId')->whereNumber('tokenId')->middleware('signed:relative')->name('training.video.stream');
 
 Route::middleware('auth:sanctum')->group(function (): void {
     Route::get('/training/resources/{resourceId}/playback', [TrainingResourceAccessController::class, 'playback'])->whereNumber('resourceId');
