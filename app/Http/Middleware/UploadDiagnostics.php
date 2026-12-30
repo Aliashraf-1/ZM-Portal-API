@@ -25,7 +25,7 @@ class UploadDiagnostics
             $response->headers->set('X-Request-ID', $id);
             // Only errors and final upload outcomes, not every successful chunk.
             if ($response->getStatusCode() >= 400 || $context['handler'] !== 'uploadChunk') {
-                Log::info('training_upload_response', $context + [
+                $this->writeDiagnostic('info', 'training_upload_response', $context + [
                     'status' => $response->getStatusCode(),
                     'elapsed_ms' => (int) round((microtime(true) - $started) * 1000),
                 ]);
@@ -34,11 +34,23 @@ class UploadDiagnostics
         } catch (\Throwable $exception) {
             // Do not log exception messages, uploaded names, headers, body,
             // credentials or document contents in the diagnostic event.
-            Log::warning('training_upload_exception', $context + [
+            $this->writeDiagnostic('warning', 'training_upload_exception', $context + [
                 'exception_type' => get_class($exception),
                 'elapsed_ms' => (int) round((microtime(true) - $started) * 1000),
             ]);
             throw $exception;
         }
     }
+
+    private function writeDiagnostic(string $level, string $event, array $context): void
+    {
+        // Disk/log transport failure must never convert a saved upload into
+        // an error response or mask its original failure.
+        try {
+            Log::log($level, $event, $context);
+        } catch (\Throwable) {
+            // Diagnostics are best effort; the actual upload result is authoritative.
+        }
+    }
+
 }
