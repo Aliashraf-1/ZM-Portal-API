@@ -210,7 +210,7 @@ class TrainingController extends Controller
                 'testRequired' => $course->trainingTest?->isPublished() ?? false,
                 'testPassed' => $testPassed,
                 'testScore' => $courseRow?->test_score,
-                'completed' => $this->isCourseCompleted($course, $seconds, $testPassed),
+                'completed' => $this->isCourseCompleted($course, $seconds, $testPassed, $user, $rows),
                 'sections' => $sectionTimes,
             ];
         }
@@ -426,6 +426,28 @@ class TrainingController extends Controller
         return true;
     }
 
+    /** Required resources are scoped to the learner's accessible, active sections. */
+    public function moduleRequirementsComplete(User $user, TrainingCourse $course, ?Collection $rows = null): bool
+    {
+        if ($this->isAdmin($user)) return true;
+        $rows ??= TrainingProgress::query()->where('user_id', $user->id)->where('course_id', $course->id)->get();
+        // Preserve an already-earned historical completion; do not regrade or rewrite it.
+        if ($rows->firstWhere('scope_key', 'course')?->completed_at) return true;
+        if (!$this->isModuleTimeComplete($course, (int) $rows->sum('seconds_spent'))) return false;
+        $course->loadMissing(['resources', 'subsections.resources']);
+        $resources = $course->resources;
+        foreach ($course->subsections as $section) {
+            if ($this->sectionAccessible($user, $section->setRelation('course', $course))) {
+                $resources = $resources->concat($section->resources);
+            }
+        }
+        $seconds = $rows->whereNotNull('resource_id')->groupBy('resource_id')->map(fn (Collection $items): int => (int) $items->sum('seconds_spent'));
+        foreach ($resources as $resource) {
+            if ((int) $seconds->get($resource->id, 0) < (int) $resource->required_minutes * 60) return false;
+        }
+        return true;
+    }
+
     public function canAccessTest(User $user, TrainingTest $test): bool
     {
         if ($this->isAdmin($user)) return true;
@@ -438,7 +460,12 @@ class TrainingController extends Controller
         if ($test->isResourcePlaced()) {
             $resource = $test->resource;
             return $resource && (int) $resource->course_id === (int) $course->id
-                && $this->isResourceUnlocked($user, $resource);
+                && $this->isResourceUnlocked($user, $resource)
+                && $this->resourceCompleted($user, $resource);
+        }
+
+        if ($test->placement_type === 'module') {
+            return $this->moduleRequirementsComplete($user, $course);
         }
 
         if ($test->isFinal()) {
@@ -449,7 +476,7 @@ class TrainingController extends Controller
                 $passed = (bool) TrainingProgress::query()
                     ->where('user_id', $user->id)->where('course_id', $item->id)
                     ->where('scope_key', 'course')->value('test_passed');
-                if (!$this->isCourseCompleted($item, $this->courseSeconds($user, $item), $passed)) return false;
+                if (!$this->isCourseCompleted($item, $this->courseSeconds($user, $item), $passed, $user)) return false;
             }
         }
 
@@ -468,8 +495,13 @@ class TrainingController extends Controller
             ->groupBy('course_id');
     }
 
-    public function isCourseCompleted(TrainingCourse $course, int $seconds, bool $testPassed): bool
+    public function isCourseCompleted(TrainingCourse $course, int $seconds, bool $testPassed, ?User $user = null, ?Collection $rows = null): bool
     {
+        if ($user && !$this->isAdmin($user)) {
+            $rows ??= TrainingProgress::query()->where('user_id', $user->id)->where('course_id', $course->id)->get();
+            if ($rows->firstWhere('scope_key', 'course')?->completed_at) return true;
+            if (!$this->moduleRequirementsComplete($user, $course, $rows)) return false;
+        }
         $timeComplete = $seconds >= (int) $course->estimated_minutes * 60;
         return $timeComplete && (!($course->trainingTest?->isPublished() ?? false) || $testPassed);
     }
@@ -485,8 +517,8 @@ class TrainingController extends Controller
         ?Collection $progressRows = null,
     ): array {
         $test = $course->trainingTest;
-        $completed = $this->isCourseCompleted($course, $seconds, $testPassed);
         $progressRows = $progressRows ?? $user->trainingProgress()->where('course_id', $course->id)->get();
+        $completed = $this->isCourseCompleted($course, $seconds, $testPassed, $user, $progressRows);
         $placedTests = TrainingTest::query()->where('course_id', $course->id)->where('placement_type', 'resource')
             ->when(!$isAdmin, fn ($query) => $query->where('is_published', true))
             ->with('questions')->orderBy('sort_order')->orderBy('id')->get()->groupBy('resource_id');
@@ -530,7 +562,8 @@ class TrainingController extends Controller
                         'calloutTone' => $section->callout_tone ?: 'blue',
                         'estimatedMinutes' => (int) $section->estimated_minutes,
                         'progressSeconds' => $secondsInSection,
-                        'isCompleted' => $secondsInSection >= (int) $section->estimated_minutes * 60,
+                        'isCompleted' => $secondsInSection >= (int) $section->estimated_minutes * 60
+                            && $sectionResources->every(fn (TrainingResource $resource): bool => (int) $sectionProgress->where('resource_id', $resource->id)->sum('seconds_spent') >= (int) $resource->required_minutes * 60),
                         'resources' => $sectionResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $progressRows, $placedTests->get($resource->id, collect())))->values(),
                     ];
                 });
