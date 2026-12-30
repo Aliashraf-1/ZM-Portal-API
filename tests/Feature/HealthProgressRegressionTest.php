@@ -39,7 +39,7 @@ class HealthProgressRegressionTest extends TestCase
         $before = DB::table('training_progress')->get()->toJson();
 
         $this->getJson('/api/health')->assertOk()->assertExactJson([
-            'status' => 'ok', 'release' => '2026-12-30-pdf-delivery',
+            'status' => 'ok', 'release' => '2026-12-30-learning-lifecycle',
         ])->assertHeader('Cache-Control', 'no-store, private');
         $this->artisan('portal:health')->assertSuccessful();
         $this->assertSame($before, DB::table('training_progress')->get()->toJson());
@@ -51,7 +51,7 @@ class HealthProgressRegressionTest extends TestCase
     {
         Schema::drop('training_role_sections');
         $this->getJson('/api/health')->assertStatus(503)->assertExactJson([
-            'status' => 'unavailable', 'release' => '2026-12-30-pdf-delivery',
+            'status' => 'unavailable', 'release' => '2026-12-30-learning-lifecycle',
         ]);
         $this->assertFalse(Schema::hasTable('training_role_sections'));
     }

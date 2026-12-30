@@ -9,6 +9,10 @@ use App\Models\TrainingCourse;
 use App\Models\TrainingProgress;
 use App\Models\TrainingResource;
 use App\Models\User;
+use App\Models\TrainingVideoProgress;
+use App\Services\VideoIntervalCredit;
+use App\Services\VideoProgressSchema;
+use Illuminate\Validation\ValidationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -24,6 +28,23 @@ class ProgressController extends Controller
         return $this->trainingController->progress($request);
     }
 
+    /** Save position only, without awarding learning time or changing older progress. */
+    public function videoPosition(Request $request, int $resourceId): JsonResponse
+    {
+        $data = $request->validate(['position_ms' => ['required', 'integer', 'min:0', 'max:7200000']]);
+        $resource = TrainingResource::with(['course', 'subsection'])->findOrFail($resourceId);
+        abort_unless($resource->type === 'video', 404);
+        abort_unless($this->trainingController->isResourceUnlocked($request->user(), $resource), 403, 'This video is locked.');
+        abort_unless(app(VideoProgressSchema::class)->tryPrepare(), 503, 'Video tracking is not ready.');
+        DB::transaction(function () use ($request, $resource, $data): void {
+            $user = User::query()->whereKey($request->user()->id)->lockForUpdate()->firstOrFail();
+            $this->trainingController->resetAccessCache();
+            abort_unless($this->trainingController->isResourceUnlocked($user, $resource), 403, 'This video is locked.');
+            app(VideoIntervalCredit::class)->credit($user, $resource, [], (int) $data['position_ms'], 0);
+        }, 3);
+        return response()->json(['saved' => true], 200, ['Cache-Control' => 'private, no-store']);
+    }
+
     public function heartbeat(Request $request): JsonResponse
     {
         $data = $request->validate([
@@ -31,6 +52,10 @@ class ProgressController extends Controller
             'subsection_slug' => ['nullable', 'string'],
             'resource_id' => ['nullable', 'integer', 'exists:training_resources,id'],
             'seconds' => ['required', 'integer', 'min:1', 'max:120'],
+            'video_intervals' => ['sometimes', 'array', 'max:120'],
+            'video_intervals.*.start' => ['required', 'integer', 'min:0', 'max:7200000'],
+            'video_intervals.*.end' => ['required', 'integer', 'min:1', 'max:7200000'],
+            'video_position_ms' => ['sometimes', 'integer', 'min:0', 'max:7200000'],
         ]);
 
         /** @var User $user */
@@ -75,6 +100,15 @@ class ProgressController extends Controller
             }
         }
 
+        if ($resource?->type === 'video') {
+            if (!isset($data['video_intervals'], $data['video_position_ms'])) {
+                throw ValidationException::withMessages(['video_intervals' => ['Refresh the learning page to use the current video progress protocol.']]);
+            }
+            abort_unless(app(VideoProgressSchema::class)->tryPrepare(), 503, 'Video tracking is not ready on this server. Contact an administrator.');
+        } elseif (isset($data['video_intervals']) || isset($data['video_position_ms'])) {
+            throw ValidationException::withMessages(['video_intervals' => ['Video playback data must belong to a video resource.']]);
+        }
+
         // Scope keys: course, section:{slug}, resource:{id}
         $scopeKey = $resource
             ? 'resource:'.$resource->id
@@ -86,6 +120,14 @@ class ProgressController extends Controller
             // Serialize credits for one learner across tabs, resources, and modules.
             // A second overlapping request cannot credit the same elapsed interval.
             User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+            // Recheck after the learner lock; a role/eligibility change must not credit a stale scope.
+            $freshUser = User::query()->findOrFail($user->id);
+            $this->trainingController->resetAccessCache();
+            if ($freshUser->role !== 'admin') {
+                abort_unless($this->trainingController->isUnlocked($freshUser, $course), 403, 'This training is locked.');
+                if ($section) abort_unless($this->trainingController->sectionAccessible($freshUser, $section), 403, 'This section is not available.');
+                if ($resource) abort_unless($this->trainingController->isResourceUnlocked($freshUser, $resource), 403, 'This resource is locked.');
+            }
             $now = now();
             $lastActivity = TrainingProgress::query()
                 ->where('user_id', $user->id)
@@ -94,6 +136,9 @@ class ProgressController extends Controller
                 ? max(0, min(120, $now->timestamp - strtotime((string) $lastActivity)))
                 : 1;
             $creditedSeconds = min((int) $data['seconds'], $elapsed);
+            if ($resource?->type === 'video') {
+                $creditedSeconds = app(VideoIntervalCredit::class)->credit($freshUser, $resource, $data['video_intervals'], (int) $data['video_position_ms'], $creditedSeconds);
+            }
 
             $row = TrainingProgress::query()->firstOrCreate(
                 ['user_id' => $user->id, 'course_id' => $course->id, 'scope_key' => $scopeKey],
@@ -118,7 +163,7 @@ class ProgressController extends Controller
                 }
             }
 
-            if ($section) {
+            if ($section && !$resource) {
                 $sectionSeconds = TrainingProgress::query()
                     ->where('user_id', $user->id)
                     ->where('course_id', $course->id)
@@ -137,7 +182,7 @@ class ProgressController extends Controller
                 ['user_id' => $user->id, 'course_id' => $course->id, 'scope_key' => 'course'],
                 ['subsection_id' => null, 'resource_id' => null, 'seconds_spent' => 0],
             );
-            $isCompleted = $this->trainingController->isCourseCompleted($course, $courseSeconds, (bool) $courseRow->test_passed);
+            $isCompleted = $this->trainingController->isCourseCompleted($course, $courseSeconds, (bool) $courseRow->test_passed, $user);
             $courseRow->forceFill([
                 'completed_at' => $isCompleted ? ($courseRow->completed_at ?: $now) : $courseRow->completed_at,
                 'last_activity_at' => $now,
@@ -162,10 +207,17 @@ class ProgressController extends Controller
         $resourceSeconds = $resource
             ? $this->trainingController->resourceSeconds($user, $resource)
             : null;
+        $sectionCompleted = null;
+        if ($section) {
+            $sectionCompleted = $sectionSeconds >= (int) $section->estimated_minutes * 60;
+            foreach ($section->resources as $item) {
+                if (!$this->trainingController->resourceCompleted($user, $item)) { $sectionCompleted = false; break; }
+            }
+        }
         $totalSeconds = (int) TrainingProgress::query()->where('user_id', $user->id)->sum('seconds_spent');
         $testPassed = (bool) TrainingProgress::query()
             ->where('user_id', $user->id)->where('course_id', $course->id)->where('scope_key', 'course')->value('test_passed');
-        $courseCompleted = $this->trainingController->isCourseCompleted($course, $courseSeconds, $testPassed);
+        $courseCompleted = $this->trainingController->isCourseCompleted($course, $courseSeconds, $testPassed, $user);
         PortalApplication::where('user_id', $user->id)->update(['total_training_seconds' => $totalSeconds]);
 
         return response()->json([
@@ -174,8 +226,10 @@ class ProgressController extends Controller
             'creditedSeconds' => $creditedSeconds,
             'sectionSlug' => $section?->slug,
             'sectionSeconds' => $sectionSeconds,
+            'sectionCompleted' => $sectionCompleted,
             'resourceId' => $resource?->id,
             'resourceSeconds' => $resourceSeconds,
+            'resourceCompleted' => $resource ? $this->trainingController->resourceCompleted($user, $resource) : null,
             'totalTrainingSeconds' => $totalSeconds,
             'timeCompleted' => $courseSeconds >= (int) $course->estimated_minutes * 60,
             'testPassed' => $testPassed,

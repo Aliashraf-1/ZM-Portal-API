@@ -9,6 +9,8 @@ use App\Models\TrainingProgress;
 use App\Models\TrainingResource;
 use App\Models\TrainingSubsection;
 use App\Models\TrainingTest;
+use App\Models\TrainingVideoProgress;
+use Illuminate\Support\Facades\Schema;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Http\JsonResponse;
@@ -128,7 +130,7 @@ class TrainingController extends Controller
             $testPassed = (bool) ($rows->firstWhere('scope_key', 'course')?->test_passed ?? false);
             $unlocked = $isAdmin ? true : $previousTimeComplete;
             $serialized[] = $this->serializeCourse($course, $user, false, $unlocked, $seconds, $testPassed, $isAdmin, $rows);
-            $previousTimeComplete = $previousTimeComplete && $this->isModuleTimeComplete($course, $seconds);
+            $previousTimeComplete = $previousTimeComplete && $this->moduleRequirementsComplete($user, $course, $rows);
         }
 
         return response()->json(['courses' => $serialized], 200, [], JSON_INVALID_UTF8_SUBSTITUTE);
@@ -186,6 +188,7 @@ class TrainingController extends Controller
             ->filter(fn (TrainingCourse $course): bool => $this->courseAccessible($user, $course))
             ->values();
         $progress = $this->progressRows($user, $courses);
+        $accessible = $this->accessibleSectionIds($user);
         $result = [];
         $totalSeconds = 0;
 
@@ -197,7 +200,7 @@ class TrainingController extends Controller
             $testPassed = (bool) ($courseRow?->test_passed ?? false);
             $sectionTimes = [];
             foreach ($rows->whereNotNull('subsection_id') as $row) {
-                if ($row->subsection) {
+                if ($row->subsection && ($accessible === null || in_array((int) $row->subsection_id, $accessible, true))) {
                     $slug = $row->subsection->slug;
                     $sectionTimes[$slug] = ($sectionTimes[$slug] ?? 0) + (int) $row->seconds_spent;
                 }
@@ -210,7 +213,7 @@ class TrainingController extends Controller
                 'testRequired' => $course->trainingTest?->isPublished() ?? false,
                 'testPassed' => $testPassed,
                 'testScore' => $courseRow?->test_score,
-                'completed' => $this->isCourseCompleted($course, $seconds, $testPassed),
+                'completed' => $this->isCourseCompleted($course, $seconds, $testPassed, $user, $rows),
                 'sections' => $sectionTimes,
             ];
         }
@@ -237,12 +240,14 @@ class TrainingController extends Controller
         $sectionNames = [];
         $resourceNames = [];
         $documents = [];
+        $videos = [];
+        $videoStates = Schema::hasTable('training_video_progress') ? TrainingVideoProgress::where('user_id', $user->id)->get()->keyBy('resource_id') : collect();
         $previousTimeComplete = true;
 
         foreach ($courses as $course) {
             $rows = $rowsByCourse->get($course->id, collect());
             $unlocked = $admin || $previousTimeComplete;
-            $previousTimeComplete = $previousTimeComplete && $this->isModuleTimeComplete($course, (int) $rows->sum('seconds_spent'));
+            $previousTimeComplete = $previousTimeComplete && $this->moduleRequirementsComplete($user, $course, $rows);
             if (!$unlocked) continue;
             $resources = $course->resources;
             foreach ($course->subsections as $section) {
@@ -253,14 +258,14 @@ class TrainingController extends Controller
             $byResource = $rows->whereNotNull('resource_id')->groupBy('resource_id');
             foreach ($resources as $resource) {
                 $resourceNames[$resource->id] = $resource->title;
-                if ($resource->type !== 'pdf') continue;
+                if (!in_array($resource->type, ['pdf', 'video'], true)) continue;
                 $resourceRows = $byResource->get($resource->id, collect());
                 $seconds = (int) $resourceRows->sum('seconds_spent');
                 $required = max(0, (int) $resource->required_minutes * 60);
                 $complete = $required > 0 && $seconds >= $required;
                 $recordedCompletion = $complete ? $resourceRows->pluck('completed_at')->filter()->sort()->first() : null;
                 $lastActivity = $resourceRows->pluck('last_activity_at')->filter()->sortDesc()->first();
-                $documents[] = [
+                $item = [
                     'id' => $resource->id,
                     'title' => $resource->title,
                     'courseSlug' => $course->slug,
@@ -271,7 +276,14 @@ class TrainingController extends Controller
                     'status' => $required === 0 ? 'reference' : ($complete ? 'completed' : ($seconds > 0 ? 'in_progress' : 'pending')),
                     'recordedCompletionAt' => $recordedCompletion?->toIso8601String(),
                     'lastActivityAt' => $lastActivity?->toIso8601String(),
+                    'type' => $resource->type,
+                    'isUnlocked' => $this->isResourceUnlocked($user, $resource, null, $rows),
                 ];
+                if ($resource->type === 'video') {
+                    $state = $videoStates->get($resource->id);
+                    $item['positionMs'] = $state?->position_ms;
+                    $videos[] = $item;
+                } else $documents[] = $item;
             }
         }
 
@@ -289,6 +301,7 @@ class TrainingController extends Controller
 
         return response()->json([
             'documents' => $documents,
+            'videos' => $videos,
             'activity' => collect($recent->items())->map(fn (TrainingActivityEvent $event): array => [
                 'id' => $event->id,
                 'courseTitle' => $courseNames[$event->course_id] ?? null,
@@ -328,11 +341,12 @@ class TrainingController extends Controller
             ->orderBy('id')
             ->get();
 
-        // Only the admin-set time gates the next module. The module test is a separate
+        // Required learning time and mandatory accessible resources gate the next
+        // module. Preserve the existing policy that the module test is a separate
         // completion step. Courses hidden by role assignments are not prerequisites.
         foreach ($previousCourses as $previous) {
             if ($this->courseAccessible($user, $previous)
-                && !$this->isModuleTimeComplete($previous, $this->courseSeconds($user, $previous))) {
+                && !$this->moduleRequirementsComplete($user, $previous)) {
                 return $this->courseUnlocks[$key] = false;
             }
         }
@@ -426,6 +440,28 @@ class TrainingController extends Controller
         return true;
     }
 
+    /** Required resources are scoped to the learner's accessible, active sections. */
+    public function moduleRequirementsComplete(User $user, TrainingCourse $course, ?Collection $rows = null): bool
+    {
+        if ($this->isAdmin($user)) return true;
+        $rows ??= TrainingProgress::query()->where('user_id', $user->id)->where('course_id', $course->id)->get();
+        // Preserve an already-earned historical completion; do not regrade or rewrite it.
+        if ($rows->firstWhere('scope_key', 'course')?->completed_at) return true;
+        if (!$this->isModuleTimeComplete($course, (int) $rows->sum('seconds_spent'))) return false;
+        $course->loadMissing(['resources', 'subsections.resources']);
+        $resources = $course->resources;
+        foreach ($course->subsections as $section) {
+            if ($this->sectionAccessible($user, $section->setRelation('course', $course))) {
+                $resources = $resources->concat($section->resources);
+            }
+        }
+        $seconds = $rows->whereNotNull('resource_id')->groupBy('resource_id')->map(fn (Collection $items): int => (int) $items->sum('seconds_spent'));
+        foreach ($resources as $resource) {
+            if ((int) $seconds->get($resource->id, 0) < (int) $resource->required_minutes * 60) return false;
+        }
+        return true;
+    }
+
     public function canAccessTest(User $user, TrainingTest $test): bool
     {
         if ($this->isAdmin($user)) return true;
@@ -438,7 +474,12 @@ class TrainingController extends Controller
         if ($test->isResourcePlaced()) {
             $resource = $test->resource;
             return $resource && (int) $resource->course_id === (int) $course->id
-                && $this->isResourceUnlocked($user, $resource);
+                && $this->isResourceUnlocked($user, $resource)
+                && $this->resourceCompleted($user, $resource);
+        }
+
+        if ($test->placement_type === 'module') {
+            return $this->moduleRequirementsComplete($user, $course);
         }
 
         if ($test->isFinal()) {
@@ -449,7 +490,7 @@ class TrainingController extends Controller
                 $passed = (bool) TrainingProgress::query()
                     ->where('user_id', $user->id)->where('course_id', $item->id)
                     ->where('scope_key', 'course')->value('test_passed');
-                if (!$this->isCourseCompleted($item, $this->courseSeconds($user, $item), $passed)) return false;
+                if (!$this->isCourseCompleted($item, $this->courseSeconds($user, $item), $passed, $user)) return false;
             }
         }
 
@@ -468,8 +509,13 @@ class TrainingController extends Controller
             ->groupBy('course_id');
     }
 
-    public function isCourseCompleted(TrainingCourse $course, int $seconds, bool $testPassed): bool
+    public function isCourseCompleted(TrainingCourse $course, int $seconds, bool $testPassed, ?User $user = null, ?Collection $rows = null): bool
     {
+        if ($user && !$this->isAdmin($user)) {
+            $rows ??= TrainingProgress::query()->where('user_id', $user->id)->where('course_id', $course->id)->get();
+            if ($rows->firstWhere('scope_key', 'course')?->completed_at) return true;
+            if (!$this->moduleRequirementsComplete($user, $course, $rows)) return false;
+        }
         $timeComplete = $seconds >= (int) $course->estimated_minutes * 60;
         return $timeComplete && (!($course->trainingTest?->isPublished() ?? false) || $testPassed);
     }
@@ -485,8 +531,8 @@ class TrainingController extends Controller
         ?Collection $progressRows = null,
     ): array {
         $test = $course->trainingTest;
-        $completed = $this->isCourseCompleted($course, $seconds, $testPassed);
         $progressRows = $progressRows ?? $user->trainingProgress()->where('course_id', $course->id)->get();
+        $completed = $this->isCourseCompleted($course, $seconds, $testPassed, $user, $progressRows);
         $placedTests = TrainingTest::query()->where('course_id', $course->id)->where('placement_type', 'resource')
             ->when(!$isAdmin, fn ($query) => $query->where('is_published', true))
             ->with('questions')->orderBy('sort_order')->orderBy('id')->get()->groupBy('resource_id');
@@ -530,7 +576,8 @@ class TrainingController extends Controller
                         'calloutTone' => $section->callout_tone ?: 'blue',
                         'estimatedMinutes' => (int) $section->estimated_minutes,
                         'progressSeconds' => $secondsInSection,
-                        'isCompleted' => $secondsInSection >= (int) $section->estimated_minutes * 60,
+                        'isCompleted' => $secondsInSection >= (int) $section->estimated_minutes * 60
+                            && $sectionResources->every(fn (TrainingResource $resource): bool => (int) $sectionProgress->where('resource_id', $resource->id)->sum('seconds_spent') >= (int) $resource->required_minutes * 60),
                         'resources' => $sectionResources->map(fn (TrainingResource $resource): array => $this->serializeResource($resource, $user, $progressRows, $placedTests->get($resource->id, collect())))->values(),
                     ];
                 });
@@ -577,7 +624,10 @@ class TrainingController extends Controller
     private function serializeResource(TrainingResource $resource, User $user, Collection $progressRows, Collection $tests): array
     {
         $unlocked = $this->isResourceUnlocked($user, $resource, null, $progressRows);
-        $url = $resource->contentUrl();
+        $ticket = $resource->type === 'video' && (bool) $resource->file_path;
+        $url = $ticket && ($resource->storage_disk ?: 'public') !== 'public' ? null : $resource->contentUrl();
+        $videoState = $unlocked && $resource->type === 'video' && Schema::hasTable('training_video_progress')
+            ? TrainingVideoProgress::where('user_id', $user->id)->where('resource_id', $resource->id)->first() : null;
         $requiredMinutes = (int) ($resource->required_minutes ?? 0);
         $seconds = (int) $progressRows->where('resource_id', $resource->id)->sum('seconds_spent');
         $completed = $requiredMinutes <= 0 || $seconds >= $requiredMinutes * 60;
@@ -595,8 +645,10 @@ class TrainingController extends Controller
             'source' => $resource->source ?: ($resource->file_path ? 'upload' : 'url'),
             'title' => $resource->title,
             'url' => $unlocked ? $url : null,
-            'publicUrl' => $unlocked ? ($resource->file_path ? $resource->public_url : $resource->url) : null,
-            'file_path' => $unlocked ? $resource->file_path : null,
+            'publicUrl' => $unlocked && !$ticket ? ($resource->file_path ? $resource->public_url : $resource->url) : null,
+            'playbackTicketRequired' => $unlocked && $ticket,
+            'videoPositionMs' => $videoState?->position_ms,
+            'file_path' => $unlocked && !$ticket ? $resource->file_path : null,
             'durationMinutes' => $resource->duration_minutes,
             'requiredMinutes' => $requiredMinutes,
             'progressSeconds' => $seconds,

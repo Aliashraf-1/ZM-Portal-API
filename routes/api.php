@@ -31,7 +31,11 @@ Route::prefix('auth')->group(function (): void {
     });
 });
 
+Route::get('/training/media/{resourceId}/{tokenId}', [TrainingResourceAccessController::class, 'videoStream'])
+    ->whereNumber('resourceId')->whereNumber('tokenId')->middleware('signed:relative')->name('training.video.stream');
+
 Route::middleware('auth:sanctum')->group(function (): void {
+    Route::get('/training/resources/{resourceId}/playback', [TrainingResourceAccessController::class, 'playback'])->whereNumber('resourceId');
     Route::get('/training/resources/{resourceId}/content', [TrainingResourceAccessController::class, 'content'])
         ->whereNumber('resourceId')->name('training.resources.content');
     Route::get('/training/courses', [TrainingController::class, 'index']);
@@ -39,10 +43,14 @@ Route::middleware('auth:sanctum')->group(function (): void {
     Route::get('/training/courses/{slug}/test', [TrainingAssessmentController::class, 'show']);
     Route::post('/training/courses/{slug}/test/submit', [TrainingAssessmentController::class, 'submit']);
     Route::get('/training/tests/{testId}', [TrainingAssessmentController::class, 'showById'])->whereNumber('testId');
+    Route::get('/training/assessment-history', [TrainingAssessmentController::class, 'history']);
+    Route::get('/training/assessment-history/{attemptId}', [TrainingAssessmentController::class, 'attemptReview'])->whereNumber('attemptId');
+    Route::get('/training/tests/{testId}/submissions/{submissionId}', [TrainingAssessmentController::class, 'submissionReceipt'])->whereNumber('testId');
     Route::get('/training/tests/{testId}/locked-answers', [TrainingAssessmentController::class, 'lockedAnswers'])->whereNumber('testId');
     Route::post('/training/tests/{testId}/submit', [TrainingAssessmentController::class, 'submitById'])->whereNumber('testId');
     Route::get('/training/history', [TrainingController::class, 'history']);
     Route::get('/training/progress', [ProgressController::class, 'index']);
+    Route::post('/training/resources/{resourceId}/position', [ProgressController::class, 'videoPosition'])->whereNumber('resourceId')->middleware('throttle:120,1');
     Route::post('/training/progress/heartbeat', [ProgressController::class, 'heartbeat'])->middleware('throttle:120,1');
 
     Route::post('/applications', [ApplicationController::class, 'store']);

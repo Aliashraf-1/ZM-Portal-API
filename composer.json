@@ -50,7 +50,10 @@
       "@php artisan storage:link --ansi",
       "@php artisan portal:health"
     ],
-    "test": "@php vendor/bin/phpunit"
+    "test": "@php vendor/bin/phpunit",
+    "post-install-cmd": [
+      "@php artisan portal:prepare-video-progress --if-configured"
+    ]
   },
   "config": {
     "optimize-autoloader": true,

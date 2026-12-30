@@ -7,7 +7,7 @@ use Illuminate\Support\Facades\Schema;
 
 class PortalHealthCheck
 {
-    public const RELEASE = '2026-12-30-pdf-delivery';
+    public const RELEASE = '2026-12-30-learning-lifecycle';
 
     /** Read-only readiness checks. No migrations, seeding, repairs, or remote AI calls. */
     public function inspect(): array
@@ -35,6 +35,7 @@ class PortalHealthCheck
                 'training_questions' => ['question_type', 'correct_answer'],
                 'training_test_attempts' => ['attempt_number', 'answers', 'question_snapshot', 'result_snapshot'],
                 'training_activity_events' => ['seconds_credited'],
+                'training_video_progress' => ['user_id', 'resource_id', 'watched_ranges', 'position_ms'],
                 'training_roles' => ['slug'],
                 'training_role_sections' => ['role_id', 'subsection_id'],
                 'training_role_user' => ['role_id', 'user_id'],
