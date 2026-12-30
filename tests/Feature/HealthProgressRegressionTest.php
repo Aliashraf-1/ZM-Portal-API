@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\TrainingActivityEvent;
 use App\Models\TrainingCourse;
 use App\Models\TrainingProgress;
 use App\Models\TrainingResource;
@@ -143,4 +144,37 @@ class HealthProgressRegressionTest extends TestCase
             ->assertJsonPath('testAttempts.0.questions.0.question', 'Original question');
         $this->assertEquals($before, DB::table('training_test_attempts')->where('id', $attempt->id)->first());
     }
+    public function test_history_reads_real_document_progress_and_events_without_revealing_hidden_roles_or_other_users(): void
+    {
+        $user = $this->learner();
+        $other = User::create(['name' => 'Other', 'email' => 'other-history@example.test', 'password' => 'test-only-password', 'role' => 'user']);
+        Sanctum::actingAs($user);
+        $course = $this->course();
+        $visible = $course->subsections()->create(['slug' => 'visible', 'title' => 'Visible section', 'is_active' => true]);
+        $hidden = $course->subsections()->create(['slug' => 'hidden', 'title' => 'Hidden section', 'is_active' => true]);
+        $role = TrainingRole::create(['name' => 'Restricted', 'slug' => 'restricted-history']);
+        $role->sections()->attach($hidden->id);
+        $pdf = $course->allResources()->create(['subsection_id' => $visible->id, 'type' => 'pdf', 'title' => 'Visible reading', 'source' => 'url', 'url' => 'https://example.test/visible.pdf', 'required_minutes' => 1]);
+        $pending = $course->allResources()->create(['subsection_id' => $visible->id, 'type' => 'pdf', 'title' => 'Pending reading', 'source' => 'url', 'url' => 'https://example.test/pending.pdf', 'required_minutes' => 2]);
+        $restricted = $course->allResources()->create(['subsection_id' => $hidden->id, 'type' => 'pdf', 'title' => 'Hidden reading', 'source' => 'url', 'url' => 'https://example.test/hidden.pdf']);
+        TrainingProgress::create(['user_id' => $user->id, 'course_id' => $course->id, 'scope_key' => 'resource:'.$pdf->id, 'resource_id' => $pdf->id, 'subsection_id' => $visible->id, 'seconds_spent' => 60, 'completed_at' => now()->subDay(), 'last_activity_at' => now()]);
+        foreach ([[$user, $pdf, $visible], [$user, $restricted, $hidden], [$other, $pdf, $visible]] as [$owner, $resource, $section]) {
+            TrainingActivityEvent::create(['user_id' => $owner->id, 'course_id' => $course->id, 'resource_id' => $resource->id, 'subsection_id' => $section->id, 'event_type' => 'heartbeat', 'seconds_credited' => 15, 'client_seconds' => 15]);
+        }
+        $before = DB::table('training_progress')->orderBy('id')->get()->toJson();
+        $beforeEvents = DB::table('training_activity_events')->orderBy('id')->get()->toJson();
+        $result = $this->getJson('/api/training/history')->assertOk()
+            ->assertJsonCount(2, 'documents')->assertJsonCount(1, 'activity')
+            ->assertJsonPath('activity.0.resourceTitle', 'Visible reading')->assertJsonPath('trend.0.seconds', 15)
+            ->assertJsonMissing(['title' => 'Hidden reading']);
+        $byId = collect($result->json('documents'))->keyBy('id');
+        $this->assertSame('completed', $byId[$pdf->id]['status']);
+        $this->assertNotNull($byId[$pdf->id]['recordedCompletionAt']);
+        $this->assertSame('pending', $byId[$pending->id]['status']);
+        $this->assertNull($byId[$pending->id]['recordedCompletionAt']);
+        $this->assertArrayNotHasKey('url', $byId[$pdf->id]);
+        $this->assertSame($before, DB::table('training_progress')->orderBy('id')->get()->toJson());
+        $this->assertSame($beforeEvents, DB::table('training_activity_events')->orderBy('id')->get()->toJson());
+    }
+
 }
