@@ -11,7 +11,7 @@ use App\Models\TrainingResource;
 use App\Models\User;
 use App\Models\TrainingVideoProgress;
 use App\Services\VideoIntervalCredit;
-use Illuminate\Support\Facades\Schema;
+use App\Services\VideoProgressSchema;
 use Illuminate\Validation\ValidationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -32,9 +32,10 @@ class ProgressController extends Controller
     public function videoPosition(Request $request, int $resourceId): JsonResponse
     {
         $data = $request->validate(['position_ms' => ['required', 'integer', 'min:0', 'max:7200000']]);
-        abort_unless(Schema::hasTable('training_video_progress'), 503, 'Video tracking is not ready.');
         $resource = TrainingResource::with(['course', 'subsection'])->findOrFail($resourceId);
         abort_unless($resource->type === 'video', 404);
+        abort_unless($this->trainingController->isResourceUnlocked($request->user(), $resource), 403, 'This video is locked.');
+        abort_unless(app(VideoProgressSchema::class)->tryPrepare(), 503, 'Video tracking is not ready.');
         DB::transaction(function () use ($request, $resource, $data): void {
             $user = User::query()->whereKey($request->user()->id)->lockForUpdate()->firstOrFail();
             $this->trainingController->resetAccessCache();
@@ -100,10 +101,10 @@ class ProgressController extends Controller
         }
 
         if ($resource?->type === 'video') {
-            abort_unless(Schema::hasTable('training_video_progress'), 503, 'Video tracking is not ready on this server. Contact an administrator.');
             if (!isset($data['video_intervals'], $data['video_position_ms'])) {
                 throw ValidationException::withMessages(['video_intervals' => ['Refresh the learning page to use the current video progress protocol.']]);
             }
+            abort_unless(app(VideoProgressSchema::class)->tryPrepare(), 503, 'Video tracking is not ready on this server. Contact an administrator.');
         } elseif (isset($data['video_intervals']) || isset($data['video_position_ms'])) {
             throw ValidationException::withMessages(['video_intervals' => ['Video playback data must belong to a video resource.']]);
         }
