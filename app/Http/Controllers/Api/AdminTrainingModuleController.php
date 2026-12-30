@@ -27,7 +27,7 @@ use Illuminate\Validation\ValidationException;
 class AdminTrainingModuleController extends Controller
 {
     private const SECTION_TYPES = ['hero', 'paragraph', 'heading', 'callout', 'list'];
-    private const QUESTION_TYPES = ['multiple_choice', 'true_false', 'short_answer'];
+    private const QUESTION_TYPES = \App\Services\AiAssessmentSettings::TYPES;
 
     public function index(): JsonResponse
     {
@@ -739,7 +739,21 @@ class AdminTrainingModuleController extends Controller
     {
         DB::transaction(function () use ($test, $data): void {
             $module = TrainingCourse::whereKey($test->course_id)->lockForUpdate()->firstOrFail();
+            $test = TrainingTest::whereKey($test->id)->lockForUpdate()->with('questions')->firstOrFail();
             $placement = $data['placement_type'] ?? $test->placement_type;
+            $settings = $test->aiSettings();
+            if ($settings && ($data['is_published'] ?? false) && !$test->isPublished()) {
+                $job = \App\Models\TrainingAiGenerationJob::find($settings['generation_job_id'] ?? '');
+                if (!$job || $job->status !== 'complete') throw ValidationException::withMessages(['is_published' => ['Finish the requested AI generation before publishing.']]);
+            }
+            if ($placement === 'section') {
+                if (!$settings) throw ValidationException::withMessages(['placement_type' => ['Use AI assessment settings for section placement.']]);
+                $sectionId = $data['section_id'] ?? $test->sectionId();
+                if (!$module->subsections()->whereKey($sectionId)->exists()) throw ValidationException::withMessages(['section_id' => ['Choose a section in this module.']]);
+                $settings['section_id'] = (int) $sectionId;
+            } elseif ($settings) $settings['section_id'] = null;
+            if ($settings) $data['published_snapshot'] = $settings;
+            unset($data['section_id']);
             if ($placement === 'resource') {
                 $resourceId = array_key_exists('resource_id', $data) ? $data['resource_id'] : $test->resource_id;
                 $resource = $module->allResources()->whereKey($resourceId ?? 0)->whereIn('type', ['pdf', 'video'])->first();
@@ -778,7 +792,8 @@ class AdminTrainingModuleController extends Controller
             'title' => ['sometimes', 'required', 'string', 'max:255'],
             'description' => ['sometimes', 'nullable', 'string', 'max:4000'],
             'pass_percentage' => ['sometimes', 'integer', 'min:1', 'max:100'],
-            'placement_type' => ['sometimes', 'in:module,final,resource'],
+            'placement_type' => ['sometimes', 'in:module,final,resource,section'],
+            'section_id' => ['sometimes','nullable','integer'],
             'resource_id' => ['sometimes', 'nullable', 'integer', 'exists:training_resources,id'],
             'sort_order' => ['sometimes', 'integer', 'min:0', 'max:10000'],
             'answer_lock_mode' => ['sometimes', 'in:lock,changeable'],
@@ -900,6 +915,8 @@ class AdminTrainingModuleController extends Controller
         ];
     }
 
+    public function serializeAiDraft(TrainingTest $test): array { return $this->serializeTest($test, true); }
+
     private function serializeTest(TrainingTest $test, bool $includeAnswers): array
     {
         return [
@@ -907,6 +924,9 @@ class AdminTrainingModuleController extends Controller
             'module_id' => (int) $test->course_id,
             'placement_type' => $test->placement_type,
             'resource_id' => $test->resource_id,
+            'section_id' => $test->sectionId(),
+            'duration_minutes' => $test->durationMinutes(),
+            'ai_settings' => $includeAnswers ? $test->aiSettings() : null,
             'sort_order' => (int) $test->sort_order,
             'title' => $test->title,
             'description' => $test->description,
@@ -926,11 +946,11 @@ class AdminTrainingModuleController extends Controller
             'training_test_id' => (int) $question->training_test_id,
             'question' => $question->question,
             'question_type' => $question->question_type,
-            'options' => $question->options,
+            'options' => $question->aiDetails() ? $question->displayOptions() : $question->options,
             'points' => (int) $question->points,
             'sort_order' => (int) $question->sort_order,
         ];
-        if ($includeAnswer) $item['correct_answer'] = $question->correct_answer;
+        if ($includeAnswer) { $item['correct_answer'] = $question->correct_answer; $item['ai_details'] = $question->aiDetails(); }
         return $item;
     }
 
@@ -954,39 +974,51 @@ class AdminTrainingModuleController extends Controller
         $data = $request->validate([
             'question' => [$partial ? 'sometimes' : 'required', 'string', 'max:2000'],
             'question_type' => [$partial ? 'sometimes' : 'required', 'in:'.implode(',', self::QUESTION_TYPES)],
-            'options' => ['sometimes', 'nullable', 'array', 'min:2', 'max:10'],
-            'options.*' => ['required', 'string', 'max:500'],
-            'correct_answer' => [$partial ? 'sometimes' : 'required', 'string', 'max:2000'],
-            'points' => ['sometimes', 'integer', 'min:1', 'max:100'],
-            'sort_order' => ['sometimes', 'integer', 'min:0', 'max:10000'],
+            'options' => ['sometimes','nullable','array','max:10'],
+            'options.*' => ['required','string','max:500'],
+            'correct_answer' => [$partial?'sometimes':'required','string','max:6000'],
+            'points' => ['sometimes','integer','min:1','max:100'],
+            'sort_order' => ['sometimes','integer','min:0','max:10000'],
+            'ai_details' => ['sometimes','array'],
+            'ai_details.difficulty' => ['sometimes','in:easy,medium,hard'],
+            'ai_details.explanation' => ['sometimes','nullable','string','max:2000'],
+            'ai_details.rubric' => ['sometimes','nullable','string','max:3000'],
+            'ai_details.partial_credit' => ['sometimes','boolean'],
+            'ai_details.accepted_answers' => ['sometimes','array','max:5'],
+            'ai_details.accepted_answers.*' => ['required','string','max:2000'],
         ]);
-        $merged = array_merge($existing?->only(['question', 'question_type', 'options', 'correct_answer', 'points', 'sort_order']) ?? [], $data);
-        $type = $merged['question_type'] ?? 'multiple_choice';
-
-        if ($type === 'multiple_choice') {
-            $options = array_values(array_filter(array_map(fn ($value) => trim((string) $value), $merged['options'] ?? []), fn ($value) => $value !== ''));
-            if (count($options) < 2) throw ValidationException::withMessages(['options' => ['Multiple-choice questions need at least two non-empty options.']]);
-            $answer = trim((string) ($merged['correct_answer'] ?? ''));
-            $matches = array_filter($options, fn ($option) => mb_strtolower($option) === mb_strtolower($answer));
-            if ($answer === '' || $matches === []) throw ValidationException::withMessages(['correct_answer' => ['Choose one of the listed options as the correct answer.']]);
-            $merged['options'] = $options;
-            $merged['correct_answer'] = (string) array_values($matches)[0];
-        } elseif ($type === 'true_false') {
-            $answer = mb_strtolower(trim((string) ($merged['correct_answer'] ?? '')));
-            if (!in_array($answer, ['true', 'false'], true)) throw ValidationException::withMessages(['correct_answer' => ['For true/false questions, the correct answer must be True or False.']]);
-            $merged['options'] = ['True', 'False'];
-            $merged['correct_answer'] = $answer === 'true' ? 'True' : 'False';
-        } else {
-            $answer = trim((string) ($merged['correct_answer'] ?? ''));
-            if ($answer === '') throw ValidationException::withMessages(['correct_answer' => ['Add the expected short answer.']]);
-            $merged['options'] = null;
-            $merged['correct_answer'] = $answer;
+        $details=$existing?->aiDetails()??[];
+        $merged=array_merge($existing?->only(['question','question_type','correct_answer','points','sort_order'])??[],['options'=>$existing?->displayOptions()],$data);
+        $type=$merged['question_type']??'multiple_choice';
+        $merged['question']=trim((string)($merged['question']??''));
+        $merged['correct_answer']=trim((string)($merged['correct_answer']??''));
+        $merged['points']=(int)($merged['points']??1);
+        $choices=array_values(array_map(fn($v)=>trim((string)$v),$merged['options']??[]));
+        if ($type==='true_false') {
+            $choices=['True','False'];
+            $answer=mb_strtolower($merged['correct_answer']);
+            if(in_array($answer,['true','false'],true))$merged['correct_answer']=$answer==='true'?'True':'False';
+        } elseif (!in_array($type,['multiple_choice','multiple_select'],true)) $choices=[];
+        if ($type==='multiple_choice'){
+            foreach($choices as $choice)if(mb_strtolower($choice)===mb_strtolower($merged['correct_answer']))$merged['correct_answer']=$choice;
         }
-
-        $merged['question'] = trim((string) ($merged['question'] ?? ''));
-        if ($merged['question'] === '') throw ValidationException::withMessages(['question' => ['Enter the question text.']]);
-        $merged['points'] = (int) ($merged['points'] ?? 1);
-        unset($merged['training_test_id']);
+        $editable=array_intersect_key($data['ai_details']??[],array_flip(['difficulty','explanation','rubric','partial_credit','accepted_answers']));
+        if ($details||$editable||!in_array($type,['multiple_choice','true_false','short_answer'],true)){
+            $details=array_replace($details,$editable,['format'=>'zd-ai-v1','choices'=>$choices]);
+            if (in_array($type,['short_answer','fill_blank'],true)){
+                // Edited answer replaces the old primary key; alternate answers are explicit.
+                $alternates=$editable['accepted_answers']??($merged['correct_answer']===($existing?->correct_answer??null)?($details['accepted_answers']??[]):[]);
+                $details['accepted_answers']=array_values(array_unique(array_merge([$merged['correct_answer']],$alternates)));
+            } elseif($type==='multiple_select') {
+                $answers=json_decode($merged['correct_answer'],true);
+                $details['accepted_answers']=is_array($answers)?$answers:[];
+            } else $details['accepted_answers']=[$merged['correct_answer']];
+            if($existing&&($existing->question!==$merged['question']||$existing->correct_answer!==$merged['correct_answer']||$existing->question_type!==$type)) $details['edited_after_generation']=true;
+            $merged['options']=$details;
+        } else $merged['options']=$choices?:null;
+        unset($merged['ai_details']);
+        $candidate=new TrainingQuestion($merged);
+        if(!$candidate->answerConfigurationValid())throw ValidationException::withMessages(['question'=>['Enter a valid question, distinct options, answer key, marks and (for descriptive formats) marking rubric.']]);
         return $merged;
     }
 }
