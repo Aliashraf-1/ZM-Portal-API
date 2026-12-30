@@ -468,8 +468,17 @@ class TrainingController extends Controller
         if (!$test->isPublished()) return false;
         $course = $test->course;
         if (!$course || !$course->is_active || !$this->isUnlocked($user, $course)) return false;
-        if (!in_array($test->placement_type, ['module', 'resource', 'final'], true)) return false;
+        if (!in_array($test->placement_type, ['module', 'resource', 'final', 'section'], true)) return false;
         if ($test->placement_type === 'module' && (int) $course->trainingTest?->id !== (int) $test->id) return false;
+
+        if ($test->placement_type === 'section') {
+            $section = $course->subsections()->with('resources')->whereKey($test->sectionId())->first();
+            if (!$section || !$this->sectionAccessible($user,$section->setRelation('course',$course))) return false;
+            $rows=TrainingProgress::where('user_id',$user->id)->where('course_id',$course->id)->get();
+            if ((int)$rows->where('subsection_id',$section->id)->sum('seconds_spent') < (int)$section->estimated_minutes*60) return false;
+            foreach($section->resources as $resource) if(!$this->resourceCompleted($user,$resource)) return false;
+            return true;
+        }
 
         if ($test->isResourcePlaced()) {
             $resource = $test->resource;
@@ -553,6 +562,7 @@ class TrainingController extends Controller
         $sections = collect();
 
         if ($withSections && $unlocked) {
+            $sectionTests = TrainingTest::where('course_id',$course->id)->where('placement_type','section')->when(!$isAdmin,fn($query)=>$query->where('is_published',true))->with('questions')->orderBy('sort_order')->orderBy('id')->get()->groupBy(fn($test)=>$test->sectionId());
             $sectionProgress = $progressRows ?? $user->trainingProgress()->where('course_id', $course->id)->get();
             // Only admins bypass section role assignments.
             $accessible = $this->accessibleSectionIds($user);
@@ -562,7 +572,7 @@ class TrainingController extends Controller
                     fn (TrainingSubsection $section): bool => in_array((int) $section->id, $accessible, true)
                 ))
                 ->values()
-                ->map(function (TrainingSubsection $section) use ($sectionProgress, $user, $progressRows, $placedTests): array {
+                ->map(function (TrainingSubsection $section) use ($sectionProgress, $user, $progressRows, $placedTests, $sectionTests): array {
                     $secondsInSection = (int) $sectionProgress
                         ->where('subsection_id', $section->id)
                         ->sum('seconds_spent');
@@ -573,6 +583,7 @@ class TrainingController extends Controller
                         'title' => $section->title,
                         'content' => $section->content,
                         'sectionType' => $section->section_type ?: 'paragraph',
+                        'tests' => $sectionTests->get($section->id,collect())->map(fn($test)=>$this->serializeTest($test,$user))->values(),
                         'calloutTone' => $section->callout_tone ?: 'blue',
                         'estimatedMinutes' => (int) $section->estimated_minutes,
                         'progressSeconds' => $secondsInSection,
