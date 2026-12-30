@@ -106,6 +106,8 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::post('/training-modules/{moduleId}/ai-jobs', [\App\Http\Controllers\Api\AiAssessmentController::class, 'start'])->whereNumber('moduleId')->middleware('throttle:10,1');
         Route::get('/ai-jobs/{id}', [\App\Http\Controllers\Api\AiAssessmentController::class, 'show']);
         Route::post('/ai-jobs/{id}/step', [\App\Http\Controllers\Api\AiAssessmentController::class, 'step'])->middleware('throttle:30,1');
+        Route::post('/ai-jobs/{id}/extend', [\App\Http\Controllers\Api\AiAssessmentController::class, 'extend'])->middleware('throttle:10,1');
+        Route::post('/ai-jobs/{id}/regenerate', [\App\Http\Controllers\Api\AiAssessmentController::class, 'regenerate'])->middleware('throttle:10,1');
         Route::post('/ai-jobs/{id}/cancel', [\App\Http\Controllers\Api\AiAssessmentController::class, 'cancel']);
         Route::get('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'getTest'])->whereNumber('moduleId');
         Route::post('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'createTest'])->whereNumber('moduleId');
