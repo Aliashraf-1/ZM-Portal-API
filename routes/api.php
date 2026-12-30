@@ -39,6 +39,8 @@ Route::middleware('auth:sanctum')->group(function (): void {
     Route::get('/training/courses/{slug}/test', [TrainingAssessmentController::class, 'show']);
     Route::post('/training/courses/{slug}/test/submit', [TrainingAssessmentController::class, 'submit']);
     Route::get('/training/tests/{testId}', [TrainingAssessmentController::class, 'showById'])->whereNumber('testId');
+    Route::get('/training/assessment-history', [TrainingAssessmentController::class, 'history']);
+    Route::get('/training/tests/{testId}/submissions/{submissionId}', [TrainingAssessmentController::class, 'submissionReceipt'])->whereNumber('testId');
     Route::get('/training/tests/{testId}/locked-answers', [TrainingAssessmentController::class, 'lockedAnswers'])->whereNumber('testId');
     Route::post('/training/tests/{testId}/submit', [TrainingAssessmentController::class, 'submitById'])->whereNumber('testId');
     Route::get('/training/history', [TrainingController::class, 'history']);
