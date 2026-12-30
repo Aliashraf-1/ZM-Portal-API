@@ -26,6 +26,17 @@ class AiAssessmentController extends Controller
         return $this->json(['configured'=>$configured,'model'=>$model,'limits'=>AiAssessmentSettings::limits(),'types'=>AiAssessmentSettings::TYPES]);
     }
 
+    public function probe(Request $request,AiAssessmentProvider $provider): JsonResponse
+    {
+        $allowed=\Illuminate\Support\Facades\RateLimiter::attempt('zd-ai-probe:'.$request->user()->id.':'.now()->toDateString(),5,fn()=>true,86400);
+        abort_unless($allowed,429,'Daily provider connection-check limit reached.');
+        try{
+            $reply=$provider->complete('Return only JSON {"ok":true} to confirm structured response support. No other content.',['operation'=>'connection_check'],64);
+            if(($reply['data']['ok']??null)!==true)return $this->json(['message'=>'The configured model did not return the expected structured response. Check its JSON mode compatibility.'],502);
+            return $this->json(['connected'=>true,'model'=>AiAssessmentSettings::provider()[2],'usage'=>$reply['tokens']]);
+        }catch(AiGenerationException $e){return $this->failure($e);}
+    }
+
     private function prepare(): void
     {
         try { app(AiAssessmentSchema::class)->ensure(); }
