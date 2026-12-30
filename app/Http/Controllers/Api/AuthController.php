@@ -47,6 +47,12 @@ class AuthController extends Controller
             throw ValidationException::withMessages(['email' => ['The supplied credentials are incorrect.']]);
         }
 
+        // Git-only hosting may not execute Composer or a migration hook. Prepare
+        // just the new table after a successful administrator login; never block login.
+        if ($user->role === 'admin' && !app()->environment('testing')) {
+            app(\App\Services\VideoProgressSchema::class)->tryPrepare();
+        }
+
         $token = $user->createToken($request->userAgent() ?: 'zameen-dost-web')->plainTextToken;
         return response()->json(['token' => $token, 'user' => $this->safeUser($user)]);
     }
