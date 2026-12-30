@@ -491,7 +491,7 @@ class TrainingController extends Controller
     private function serializeResource(TrainingResource $resource, User $user, Collection $progressRows, Collection $tests): array
     {
         $unlocked = $this->isResourceUnlocked($user, $resource, null, $progressRows);
-        $url = $resource->file_path ? '/storage/'.$resource->file_path : $resource->url;
+        $url = $resource->contentUrl();
         $requiredMinutes = (int) ($resource->required_minutes ?? 0);
         $seconds = (int) $progressRows->where('resource_id', $resource->id)->sum('seconds_spent');
         $completed = $requiredMinutes <= 0 || $seconds >= $requiredMinutes * 60;

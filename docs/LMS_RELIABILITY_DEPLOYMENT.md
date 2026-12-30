@@ -1,6 +1,11 @@
 # Deploying the LMS reliability release
 
-**Release marker:** `2026-12-29-lms-reliability`
+**Release marker:** `2026-12-30-pdf-delivery`
+
+The PDF follow-up release preserves all existing file locations and database records. The frontend serves its matching PDF.js worker as a versioned `.js` asset so Hostinger returns a JavaScript MIME type. The backend restores delivery of PDF records whose existing `storage_disk` is `local`: serializers return `/api/training/resources/{id}/content`, and every request requires authentication and the existing role/module/section/resource access checks. Public PDFs keep their existing `/storage/...` URLs. No migration, file move, public-link fallback, or new storage permission is required.
+
+Deploy this backend before the matching frontend so the authenticated private-PDF URL is available. The frontend must send its existing bearer token only to the exact same-origin PDF endpoint, including range requests and downloads. The endpoint returns inline `application/pdf`, private/no-store caching, and supports GET/HEAD and byte ranges. Unauthorized/locked requests remain denied; missing or invalid stored files receive controlled JSON errors. Automatic AI source extraction also honors the recorded PDF disk.
+
 
 **Backend:** `https://api.zameendost.online`
 
@@ -77,7 +82,7 @@ curl --fail --silent --show-error https://api.zameendost.online/api/health
 Expected JSON for this release:
 
 ```json
-{"status":"ok","release":"2026-12-29-lms-reliability"}
+{"status":"ok","release":"2026-12-30-pdf-delivery"}
 ```
 
 HTTP 503 means one or more readiness checks failed; use the CLI output and private application logs for detail. A different release marker or missing endpoint means the expected code/routing has not been verified. A 200 health response does not prove that existing PDFs, authentication, provider access or browser interactions all work; perform the functional checks below as well.

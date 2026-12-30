@@ -9,6 +9,7 @@ use App\Models\TrainingProgress;
 use App\Models\TrainingResource;
 use App\Models\TrainingSubsection;
 use App\Services\QuizGenerator;
+use App\Services\TrainingMediaStorage;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -72,13 +73,13 @@ class AdminTrainingController extends Controller
         return response()->json(['course' => $this->serializeCourse($this->findCourse($slug))]);
     }
 
-    public function uploadResource(Request $request, string $slug): JsonResponse
+    public function uploadResource(Request $request, string $slug, TrainingMediaStorage $media): JsonResponse
     {
         $course = $this->findCourse($slug);
         $data = $request->validate([
             'type' => ['required', 'in:video,pdf,image'],
             'title' => ['required', 'string', 'max:255'],
-            'url' => ['required_if:type,video', 'nullable', 'url', 'max:2048'],
+            'url' => ['required_if:type,video', 'nullable', 'url:http,https', 'max:2048'],
             'file' => ['required_if:type,pdf,image', 'nullable', 'file', 'max:10240'],
             'subsection_slug' => ['nullable', 'string', 'exists:training_subsections,slug'],
         ]);
@@ -89,24 +90,20 @@ class AdminTrainingController extends Controller
         }
 
         $file = $request->file('file');
-        if ($data['type'] === 'pdf' && $file && strtolower($file->getClientOriginalExtension()) !== 'pdf') {
-            return response()->json(['message' => 'SOP documents must be PDF files.'], 422);
-        }
-        if ($data['type'] === 'image' && $file && !str_starts_with((string) $file->getMimeType(), 'image/')) {
-            return response()->json(['message' => 'Choose a valid image file.'], 422);
-        }
-
-        $path = $file ? $file->store('training/'.$course->slug, 'public') : null;
+        // Older clients must use the same content/MIME checks as the current editor.
+        // A .pdf filename alone does not establish that the saved bytes are a PDF.
+        $fileData = $file ? $media->storeUploaded($file, $course->id, $data['type']) : null;
         $scope = TrainingResource::where('course_id', $course->id);
         $section ? $scope->where('subsection_id', $section->id) : $scope->whereNull('subsection_id');
         $resource = TrainingResource::create([
             'course_id' => $course->id,
             'subsection_id' => $section?->id,
             'type' => $data['type'],
+            'source' => $fileData ? 'upload' : 'url',
             'title' => $data['title'],
             'url' => $data['type'] === 'video' ? $data['url'] : null,
-            'file_path' => $path,
-            'mime_type' => $file?->getMimeType(),
+            'file_path' => $fileData['path'] ?? null,
+            'mime_type' => $fileData['mime_type'] ?? null,
             'sort_order' => (int) $scope->max('sort_order') + 1,
         ]);
 
@@ -239,7 +236,7 @@ class AdminTrainingController extends Controller
             'id' => $resource->id,
             'type' => $resource->type,
             'title' => $resource->title,
-            'url' => $resource->file_path ? '/storage/'.$resource->file_path : $resource->url,
+            'url' => $resource->contentUrl(),
             'sortOrder' => (int) $resource->sort_order,
             'mimeType' => $resource->mime_type,
         ];

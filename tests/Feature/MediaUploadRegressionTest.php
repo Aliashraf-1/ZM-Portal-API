@@ -1,0 +1,168 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\TrainingCourse;
+use App\Models\TrainingResource;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use Laravel\Sanctum\Sanctum;
+use PHPUnit\Framework\Attributes\DataProvider;
+use Tests\TestCase;
+
+class MediaUploadRegressionTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private TrainingCourse $module;
+    private User $admin;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        Storage::fake('public');
+        Storage::fake('local');
+        $this->module = TrainingCourse::create(['slug' => 'media-audit', 'title' => 'Media audit']);
+        $this->admin = User::create([
+            'name' => 'Media administrator', 'email' => 'media-admin@example.test',
+            'password' => 'test-password', 'role' => 'admin',
+        ]);
+    }
+
+    #[DataProvider('uploadEndpoints')]
+    public function test_pdf_upload_rejects_html_renamed_as_pdf_before_saving_anything(bool $legacy): void
+    {
+        Sanctum::actingAs($this->admin);
+        $this->postJson($this->uploadEndpoint($legacy), [
+            'type' => 'pdf', 'title' => 'Invalid document',
+            'file' => UploadedFile::fake()->createWithContent('guide.pdf', '<!doctype html><html><body>This is not a PDF.</body></html>'),
+        ])->assertUnprocessable()->assertJsonValidationErrors('file');
+        $this->assertDatabaseCount('training_resources', 0);
+        $this->assertSame([], Storage::disk('public')->allFiles());
+    }
+
+    #[DataProvider('uploadEndpoints')]
+    public function test_pdf_upload_preserves_the_file_bytes_and_returns_a_pdf_source(bool $legacy): void
+    {
+        Sanctum::actingAs($this->admin);
+        $bytes = file_get_contents(__DIR__.'/../Fixtures/generation-source.pdf');
+        $response = $this->postJson($this->uploadEndpoint($legacy), [
+            'type' => 'pdf', 'title' => 'Uploaded lesson',
+            'file' => UploadedFile::fake()->createWithContent('guide.PDF', $bytes),
+        ])->assertCreated();
+        $resource = TrainingResource::findOrFail($response->json('resource.id'));
+        $this->assertSame('application/pdf', $resource->mime_type);
+        $this->assertStringEndsWith('.pdf', $resource->file_path);
+        $this->assertSame($bytes, Storage::disk('public')->get($resource->file_path));
+        $response->assertJsonPath('resource.url', '/storage/'.$resource->file_path);
+        $this->assertDatabaseCount('training_resources', 1);
+    }
+
+    public static function uploadEndpoints(): array
+    {
+        return ['current editor' => [false], 'compatibility editor' => [true]];
+    }
+
+    public function test_unauthenticated_and_learner_uploads_are_rejected_without_storing_files(): void
+    {
+        $this->postJson($this->uploadEndpoint(false), [])->assertUnauthorized();
+        $learner = User::create([
+            'name' => 'Learner', 'email' => 'media-learner@example.test',
+            'password' => 'test-password', 'role' => 'user',
+        ]);
+        Sanctum::actingAs($learner);
+        $this->postJson($this->uploadEndpoint(false), [])->assertForbidden();
+        $this->postJson($this->uploadEndpoint(true), [])->assertForbidden();
+        $this->postJson('/api/admin/uploads/chunk', [])->assertForbidden();
+        $this->postJson('/api/admin/uploads/complete', [])->assertForbidden();
+        $this->assertDatabaseCount('training_resources', 0);
+        $this->assertSame([], Storage::disk('public')->allFiles());
+        $this->assertSame([], Storage::disk('local')->allFiles());
+    }
+
+    public function test_a_section_from_another_module_cannot_receive_an_upload(): void
+    {
+        Sanctum::actingAs($this->admin);
+        $other = TrainingCourse::create(['slug' => 'other-media', 'title' => 'Other media']);
+        $section = $other->subsections()->create(['slug' => 'other', 'title' => 'Other section']);
+        $this->postJson($this->uploadEndpoint(false), [
+            'type' => 'pdf', 'section_id' => $section->id,
+            'file' => UploadedFile::fake()->createWithContent('guide.pdf', file_get_contents(__DIR__.'/../Fixtures/generation-source.pdf')),
+        ])->assertUnprocessable()->assertJsonPath('message', 'The section does not belong to this module.');
+        $this->assertDatabaseCount('training_resources', 0);
+        $this->assertSame([], Storage::disk('public')->allFiles());
+    }
+
+    public function test_chunked_pdf_upload_is_owned_by_its_uploader_and_assembles_without_changing_bytes(): void
+    {
+        Sanctum::actingAs($this->admin);
+        $uploadId = (string) Str::uuid();
+        $bytes = file_get_contents(__DIR__.'/../Fixtures/generation-source.pdf');
+        $split = intdiv(strlen($bytes), 2);
+        foreach ([substr($bytes, 0, $split), substr($bytes, $split)] as $index => $part) {
+            $this->postJson('/api/admin/uploads/chunk', [
+                'upload_id' => $uploadId, 'chunk_index' => $index, 'total_chunks' => 2,
+                'file' => UploadedFile::fake()->createWithContent('part.bin', $part),
+            ])->assertOk()->assertJsonPath('stored', true);
+        }
+        $payload = [
+            'upload_id' => $uploadId, 'total_chunks' => 2, 'file_name' => 'guide.pdf',
+            'module_id' => $this->module->id, 'type' => 'pdf', 'title' => 'Assembled lesson',
+        ];
+        $otherAdmin = User::create([
+            'name' => 'Other administrator', 'email' => 'other-media-admin@example.test',
+            'password' => 'test-password', 'role' => 'admin',
+        ]);
+        Sanctum::actingAs($otherAdmin);
+        $this->postJson('/api/admin/uploads/complete', $payload)->assertNotFound();
+        $this->assertDatabaseCount('training_resources', 0);
+        Sanctum::actingAs($this->admin);
+        $response = $this->postJson('/api/admin/uploads/complete', $payload)->assertCreated();
+        $resource = TrainingResource::findOrFail($response->json('resource.id'));
+        $this->assertSame($bytes, Storage::disk('public')->get($resource->file_path));
+        $this->assertSame('application/pdf', $resource->mime_type);
+        $this->assertSame([], Storage::disk('local')->allFiles());
+        $this->postJson('/api/admin/uploads/complete', $payload)->assertNotFound();
+        $this->assertDatabaseCount('training_resources', 1);
+    }
+
+    public function test_non_browser_url_schemes_are_rejected_at_creation_and_edit(): void
+    {
+        Sanctum::actingAs($this->admin);
+        $this->postJson('/api/admin/training-modules/'.$this->module->id.'/resources', [
+            'type' => 'pdf', 'title' => 'Unsupported link', 'url' => 'ftp://files.example.test/guide.pdf',
+        ])->assertUnprocessable()->assertJsonValidationErrors('url');
+        $resource = $this->module->allResources()->create([
+            'type' => 'pdf', 'source' => 'url', 'title' => 'Existing lesson', 'url' => 'https://files.example.test/guide.pdf',
+        ]);
+        $before = $resource->fresh()->getRawOriginal();
+        $this->putJson('/api/admin/training-resources/'.$resource->id, ['url' => 'ftp://files.example.test/guide.pdf'])
+            ->assertUnprocessable()->assertJsonValidationErrors('url');
+        $this->assertSame($before, $resource->fresh()->getRawOriginal());
+    }
+
+    public function test_clearing_a_link_source_is_rejected_and_does_not_break_an_existing_resource(): void
+    {
+        Sanctum::actingAs($this->admin);
+        $resource = $this->module->allResources()->create([
+            'type' => 'pdf', 'source' => 'url', 'title' => 'Existing lesson', 'url' => 'https://files.example.test/guide.pdf',
+        ]);
+        $before = $resource->fresh()->getRawOriginal();
+        $this->putJson('/api/admin/training-resources/'.$resource->id, ['url' => null])
+            ->assertUnprocessable()->assertJsonValidationErrors('url');
+        $this->assertSame($before, $resource->fresh()->getRawOriginal());
+        // Unrelated metadata edits remain valid without having to resend the URL.
+        $this->putJson('/api/admin/training-resources/'.$resource->id, ['title' => 'Renamed lesson'])
+            ->assertOk()->assertJsonPath('resource.url', 'https://files.example.test/guide.pdf');
+    }
+
+    private function uploadEndpoint(bool $legacy): string
+    {
+        return $legacy
+            ? '/api/admin/courses/'.$this->module->slug.'/resources'
+            : '/api/admin/training-modules/'.$this->module->id.'/resources/upload';
+    }
+}

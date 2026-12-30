@@ -24,8 +24,20 @@ class TrainingResource extends Model
 
     protected $appends = ['public_url'];
 
+    public function isPrivatePdf(): bool
+    {
+        return $this->type === 'pdf' && (bool) $this->file_path && ($this->storage_disk ?: 'public') !== 'public';
+    }
+
+    public function contentUrl(): ?string
+    {
+        if ($this->isPrivatePdf()) return '/api/training/resources/'.$this->id.'/content';
+        return $this->file_path ? '/storage/'.$this->file_path : $this->url;
+    }
+
     public function getPublicUrlAttribute(): ?string
     {
+        if ($this->isPrivatePdf()) return null;
         if ($this->file_path) return Storage::disk('public')->url($this->file_path);
         return $this->url;
     }

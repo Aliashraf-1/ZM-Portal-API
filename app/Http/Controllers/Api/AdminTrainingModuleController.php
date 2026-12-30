@@ -202,7 +202,7 @@ class AdminTrainingModuleController extends Controller
         $data = $request->validate([
             'type' => ['required', 'in:video,pdf,image'],
             'title' => ['required', 'string', 'max:255'],
-            'url' => ['required', 'url', 'max:2048'],
+            'url' => ['required', 'url:http,https', 'max:2048'],
             'section_id' => ['nullable', 'integer', 'exists:training_subsections,id'],
             'duration_minutes' => ['required_if:type,video', 'nullable', 'integer', 'min:1', 'max:120'],
             'required_minutes' => ['sometimes', 'nullable', 'integer', 'min:0', 'max:600'],
@@ -280,9 +280,12 @@ class AdminTrainingModuleController extends Controller
     {
         $resource = TrainingResource::findOrFail($id);
         $module = TrainingCourse::findOrFail($resource->course_id);
+        $isUpload = $resource->file_path || $resource->source === 'upload';
         $data = $request->validate([
             'title' => ['sometimes', 'required', 'string', 'max:255'],
-            'url' => ['sometimes', 'nullable', 'url', 'max:2048'],
+            // An uploaded resource keeps its stored file. A link edit must leave a
+            // usable browser URL, while a title-only edit need not resend the link.
+            'url' => $isUpload ? ['exclude'] : ['sometimes', 'required', 'url:http,https', 'max:2048'],
             'section_id' => ['sometimes', 'nullable', 'integer', 'exists:training_subsections,id'],
             'duration_minutes' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:120'],
             'required_minutes' => ['sometimes', 'nullable', 'integer', 'min:0', 'max:600'],
@@ -296,7 +299,7 @@ class AdminTrainingModuleController extends Controller
             $data['subsection_id'] = $section?->id;
             unset($data['section_id']);
         }
-        if ($resource->source === 'upload') unset($data['url']);
+        if ($isUpload) unset($data['url']);
         $resource->fill($data)->save();
         return response()->json(['resource' => $this->serializeResource($resource->fresh())]);
     }
@@ -766,7 +769,7 @@ class AdminTrainingModuleController extends Controller
 
     private function serializeResource(TrainingResource $resource): array
     {
-        $url = $resource->file_path ? '/storage/'.$resource->file_path : $resource->url;
+        $url = $resource->contentUrl();
         return [
             'id' => $resource->id,
             'module_id' => (int) $resource->course_id,

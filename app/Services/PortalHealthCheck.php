@@ -7,7 +7,7 @@ use Illuminate\Support\Facades\Schema;
 
 class PortalHealthCheck
 {
-    public const RELEASE = '2026-12-29-lms-reliability';
+    public const RELEASE = '2026-12-30-pdf-delivery';
 
     /** Read-only readiness checks. No migrations, seeding, repairs, or remote AI calls. */
     public function inspect(): array

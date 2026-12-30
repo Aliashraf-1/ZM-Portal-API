@@ -2,7 +2,7 @@
 
 Laravel 12 API for authentication, training, roles, media, assessments, progress and applications.
 
-**Release: `2026-12-29-lms-reliability`.** The matching frontend is maintained in the separate frontend repository. Follow [the release deployment checklist](docs/LMS_RELIABILITY_DEPLOYMENT.md) for the existing Hostinger installation.
+**Release: `2026-12-30-pdf-delivery`.** The matching frontend is maintained in the separate frontend repository. Follow [the release deployment checklist](docs/LMS_RELIABILITY_DEPLOYMENT.md) for the existing Hostinger installation.
 
 ## Existing installation: preserve its data
 

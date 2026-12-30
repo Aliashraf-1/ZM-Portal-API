@@ -4,6 +4,7 @@ use App\Http\Controllers\Api\AdminController;
 use App\Http\Controllers\Api\AdminTrainingController;
 use App\Http\Controllers\Api\AdminTrainingModuleController;
 use App\Http\Controllers\Api\TrainingAssessmentController;
+use App\Http\Controllers\Api\TrainingResourceAccessController;
 use App\Http\Controllers\Api\ApplicationController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\ProgressController;
@@ -31,6 +32,8 @@ Route::prefix('auth')->group(function (): void {
 });
 
 Route::middleware('auth:sanctum')->group(function (): void {
+    Route::get('/training/resources/{resourceId}/content', [TrainingResourceAccessController::class, 'content'])
+        ->whereNumber('resourceId')->name('training.resources.content');
     Route::get('/training/courses', [TrainingController::class, 'index']);
     Route::get('/training/courses/{slug}', [TrainingController::class, 'show']);
     Route::get('/training/courses/{slug}/test', [TrainingAssessmentController::class, 'show']);

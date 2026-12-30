@@ -92,11 +92,15 @@ class TrainingGenerationSource
         if (! str_starts_with($path, 'training/') || preg_match('~(?:^|/)\.\.(?:/|$)|[\\\\\x00]|://~', $path)) {
             $this->invalid('source_resource_ids', 'The selected PDF has an invalid storage path. Upload the document again.');
         }
+        $diskName = $resource->storage_disk ?: 'public';
+        if (!in_array($diskName, ['local', 'public'], true)) {
+            $this->invalid('source_resource_ids', 'The selected PDF storage location is unavailable.');
+        }
 
         $maxBytes = max(1024, min(PdfTextExtractor::MAX_FILE_BYTES, (int) config('services.openai.max_pdf_bytes', PdfTextExtractor::MAX_FILE_BYTES)));
         $stream = null;
         try {
-            $disk = Storage::disk('public');
+            $disk = Storage::disk($diskName);
             if (! $disk->exists($path)) {
                 $this->invalid('source_resource_ids', 'The file for “'.$resource->title.'” is missing. Upload the PDF again.');
             }

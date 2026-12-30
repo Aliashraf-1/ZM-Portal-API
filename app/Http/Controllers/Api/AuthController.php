@@ -14,6 +14,11 @@ class AuthController extends Controller
 {
     public function register(Request $request): JsonResponse
     {
+        // Validate the exact email value that will be stored. Otherwise a case
+        // variant can pass uniqueness validation and fail with a database error.
+        if (is_string($request->input('email'))) {
+            $request->merge(['email' => strtolower($request->input('email'))]);
+        }
         $data = $request->validate([
             'name' => ['required', 'string', 'max:120'],
             'email' => ['required', 'email', 'max:190', 'unique:users,email'],
@@ -59,7 +64,7 @@ class AuthController extends Controller
     {
         $user = $request->user();
         $data = $request->validate([
-            'role_id' => ['nullable', 'integer'],
+            'role_id' => ['present', 'nullable', 'integer', 'min:1'],
         ]);
 
         if (!empty($data['role_id'])) {
