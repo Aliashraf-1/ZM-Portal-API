@@ -123,7 +123,7 @@ class AiAssessmentController extends Controller
             'pass_percentage'=>(int)$data['pass_percentage'],'duration_minutes'=>$data['duration_minutes']??null,
             'answer_lock_mode'=>$data['answer_lock_mode']??'changeable','difficulty'=>$data['difficulty'],'language'=>$data['language'],
             'style'=>$data['style'],'topic'=>$data['topic']??'','instructions'=>$data['instructions']??'','partial_credit'=>$data['partial_credit']??false,
-            'resource_ids'=>$ids,'max_calls'=>min($limits['dailyCalls'],(int)ceil($count/$limits['batchSize'])*3+5),
+            'resource_ids'=>$ids,'max_calls'=>(int)ceil($count/$limits['batchSize'])*3+5,
             'batch_size'=>$limits['batchSize'],
         ];
         $this->prepare();
@@ -173,6 +173,7 @@ class AiAssessmentController extends Controller
             $today=now()->toDateString(); $calls=0;
             foreach (Job::where('user_id',$owner)->where('updated_at','>=',now()->startOfDay())->cursor() as $item) $calls+=(int)($item->state['call_dates'][$today]??0);
             abort_if($calls>=AiAssessmentSettings::limits()['dailyCalls']||($state['calls']??0)>=$settings['max_calls'],429,'AI call budget reached. Saved drafts are preserved.');
+            abort_if(!$job->test_id && !empty($state['completed']),409,'The saved draft was removed. This generation job cannot be resumed.');
             if ($job->test_id) {
                 $test=TrainingTest::with('questions')->find($job->test_id);
                 abort_unless($test&&!$test->isPublished()&&$test->questions->count()===count($state['completed']),409,'The in-progress draft changed. Preserve it and create a new generation job.');
@@ -227,7 +228,12 @@ class AiAssessmentController extends Controller
                 $state['message']='The draft changed during generation. No new questions were saved.';
                 $job->update(['state'=>$state,'status'=>'paused']); return $job;
             }
+            if ((!$test && !empty($state['completed'])) || ($test && $test->questions->pluck('id')->map(fn($v)=>(int)$v)->sort()->values()->all()!==collect($state['completed'])->map(fn($v)=>(int)$v)->sort()->values()->all())) {
+                $state['message']='The saved draft was removed or its questions changed. No new questions were saved.';
+                $job->update(['state'=>$state,'status'=>'paused']); return $job;
+            }
             $previous=$test?$test->questions->pluck('question')->all():[];
+            $beforeCount=count($state['completed']);
             foreach($generated['questions'] as $slot=>$question){
                 if(isset($state['completed'][$slot])||AiAssessmentProvider::duplicate($question['question'],$previous))continue;
                 if(!$test){
@@ -245,7 +251,7 @@ class AiAssessmentController extends Controller
             }
             unset($state['error_code']);
             $done=count($state['completed']);
-            $status=$done===$settings['count']?'complete':(count($generated['questions'])===0?'paused':'ready');
+            $status=$done===$settings['count']?'complete':($done===$beforeCount?'paused':'ready');
             $state['message']=$status==='complete'?'Requested question count saved. Review the unpublished draft.':($status==='paused'?'No valid new questions were returned. Check the selected sources before resuming.':'Validated batch saved. Missing or invalid items will be requested in the next batch.');
             $job->fill(['state'=>$state,'status'=>$status])->save();
             return $job;
