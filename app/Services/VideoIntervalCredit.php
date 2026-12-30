@@ -21,7 +21,7 @@ class VideoIntervalCredit
         $old = $state->watched_ranges ?? [];
         // The admin duration is in whole minutes, not exact media length.
         // Allow rounding of the last partial minute, capped to two hours.
-        $maximum = min(7200000, max(60000, ((int) $resource->duration_minutes + 1) * 60000));
+        $maximum = $resource->duration_minutes > 0 ? min(7200000, ((int) $resource->duration_minutes + 1) * 60000) : 7200000;
         $previous = $this->merge($old);
         $incoming = [];
         foreach ($intervals as $interval) {
