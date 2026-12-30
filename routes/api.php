@@ -101,6 +101,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::get('/training-tests/{testId}/pending-reviews', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'index'])->whereNumber('testId');
         Route::post('/assessment-reviews/{attemptId}/suggest', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'suggest'])->whereNumber('attemptId')->middleware('throttle:10,1');
         Route::post('/assessment-reviews/{attemptId}/finalize', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'finalize'])->whereNumber('attemptId');
+        Route::post('/ai-assessments/probe', [\App\Http\Controllers\Api\AiAssessmentController::class, 'probe'])->middleware('throttle:3,1');
         Route::get('/ai-assessments/configuration', [\App\Http\Controllers\Api\AiAssessmentController::class, 'configuration']);
         Route::get('/training-modules/{moduleId}/ai-jobs', [\App\Http\Controllers\Api\AiAssessmentController::class, 'index'])->whereNumber('moduleId');
         Route::post('/training-modules/{moduleId}/ai-jobs', [\App\Http\Controllers\Api\AiAssessmentController::class, 'start'])->whereNumber('moduleId')->middleware('throttle:10,1');
