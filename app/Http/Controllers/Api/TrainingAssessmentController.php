@@ -42,7 +42,7 @@ class TrainingAssessmentController extends Controller
         $test = $this->moduleTest($slug);
         $this->requireAccess($request->user(), $test);
 
-        return $this->gradeTest($request->user(), $test, $this->validatedAnswers($request));
+        return $this->gradeTest($request->user(), $test, $this->validatedAnswers($request), $request->validate(['submission_id' => ['nullable', 'uuid']])['submission_id'] ?? null);
     }
 
     public function submitById(Request $request, int $testId): JsonResponse
@@ -50,7 +50,7 @@ class TrainingAssessmentController extends Controller
         $test = TrainingTest::with('questions')->findOrFail($testId);
         $this->requireAccess($request->user(), $test);
 
-        return $this->gradeTest($request->user(), $test, $this->validatedAnswers($request));
+        return $this->gradeTest($request->user(), $test, $this->validatedAnswers($request), $request->validate(['submission_id' => ['nullable', 'uuid']])['submission_id'] ?? null);
     }
 
     private function moduleTest(string $slug): TrainingTest
@@ -86,14 +86,25 @@ class TrainingAssessmentController extends Controller
      * existing row also serializes the first attempt, when there is no attempt row to lock yet.
      * No past attempts, answers, questions or grades are changed here.
      */
-    private function gradeTest(User $user, TrainingTest $test, array $answers): JsonResponse
+    private function gradeTest(User $user, TrainingTest $test, array $answers, ?string $submissionId = null): JsonResponse
     {
-        $result = DB::transaction(function () use ($user, $test, $answers): array {
+        $submissionId = $submissionId ? strtolower($submissionId) : null;
+        ksort($answers, SORT_STRING);
+        $submissionHash = hash('sha256', json_encode($answers, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE));
+        $result = DB::transaction(function () use ($user, $test, $answers, $submissionId, $submissionHash): array {
             $user = User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
             $test = TrainingTest::query()->whereKey($test->id)->lockForUpdate()
                 ->with(['questions', 'course'])->firstOrFail();
             $this->trainingController->resetAccessCache();
             $this->requireAccess($user, $test);
+            // A lost HTTP response must not consume another attempt. Receipts are
+            // stored only in newly created result snapshots, under the user row lock.
+            if ($submissionId && ($saved = $this->findSubmission($user, $test, $submissionId))) {
+                if (!hash_equals((string) ($saved->result_snapshot['submissionHash'] ?? ''), $submissionHash)) {
+                    throw new HttpResponseException($this->json(['message' => 'This submission reference is already associated with different answers. Check the saved attempt.'], 409));
+                }
+                return $this->resultWithCounters($saved, $test, $user);
+            }
             if ($message = $test->configurationError()) {
                 throw new HttpResponseException($this->json(['message' => $message], 409));
             }
@@ -182,6 +193,8 @@ class TrainingAssessmentController extends Controller
                 'passed' => $passed,
                 'testId' => $test->id,
                 'placementType' => $test->placement_type,
+                'submissionId' => $submissionId,
+                'submissionHash' => $submissionId ? $submissionHash : null,
                 'questions' => $results,
             ];
             $attempt = TrainingTestAttempt::create([
@@ -211,23 +224,72 @@ class TrainingAssessmentController extends Controller
                 $row->test_score = $storedScore;
                 // A later unsuccessful attempt never revokes an already-earned completion.
                 if ($passed) $row->test_passed = true;
-                if ($this->trainingController->isCourseCompleted($course, $this->trainingController->courseSeconds($user, $course), (bool) $row->test_passed)) {
+                if ($this->trainingController->isCourseCompleted($course, $this->trainingController->courseSeconds($user, $course), (bool) $row->test_passed, $user)) {
                     $row->completed_at = $row->completed_at ?: now();
                 }
                 $row->save();
             }
 
-            $result = $this->attemptResult($attempt, $test);
-            $result += $this->completionState($user, $test);
-            $result['attemptsUsed'] = $attemptsUsed + 1;
-            $result['attemptsRemaining'] = $test->attemptLimit() === null ? null : max(0, $test->attemptLimit() - $attemptsUsed - 1);
-            $result['answerLockMode'] = $test->locksAnswers() ? 'lock' : 'changeable';
-            $result['lockedAnswers'] = (object) ($test->locksAnswers() ? $effective : []);
-
-            return $result;
+            return $this->resultWithCounters($attempt, $test, $user);
         }, 3);
 
         return $this->json(['result' => $result]);
+    }
+
+    private function findSubmission(User $user, TrainingTest $test, string $submissionId): ?TrainingTestAttempt
+    {
+        // Query one user's test history only. Decode through the legacy-compatible cast.
+        foreach ($this->completedAttempts($user, $test)->orderByDesc('id')->cursor() as $attempt) {
+            $stored = $attempt->result_snapshot['submissionId'] ?? null;
+            if (is_string($stored) && hash_equals($stored, $submissionId)) return $attempt;
+        }
+        return null;
+    }
+
+    private function resultWithCounters(TrainingTestAttempt $attempt, TrainingTest $test, User $user): array
+    {
+        $used = $this->completedAttempts($user, $test)->count();
+        return $this->attemptResult($attempt, $test) + $this->completionState($user, $test) + [
+            'attemptsUsed' => $used,
+            'attemptsRemaining' => $test->attemptLimit() === null ? null : max(0, $test->attemptLimit() - $used),
+            'answerLockMode' => $test->locksAnswers() ? 'lock' : 'changeable',
+            'lockedAnswers' => (object) ($test->locksAnswers() ? $this->frozenAnswers($user, $test) : []),
+        ];
+    }
+
+    public function submissionReceipt(Request $request, int $testId, string $submissionId): JsonResponse
+    {
+        abort_unless(\Illuminate\Support\Str::isUuid($submissionId), 404);
+        $test = TrainingTest::with('questions')->findOrFail($testId);
+        $this->requireAccess($request->user(), $test);
+        $attempt = $this->findSubmission($request->user(), $test, strtolower($submissionId));
+        abort_unless($attempt, 404, 'No saved submission was found for this reference.');
+        return $this->json(['result' => $this->resultWithCounters($attempt, $test, $request->user())])->header('Cache-Control', 'private, no-store');
+    }
+
+    /** User-owned historical summaries, including attempts whose tests no longer exist. */
+    public function history(Request $request): JsonResponse
+    {
+        $query = TrainingTestAttempt::query()->where('user_id', $request->user()->id)->where('status', 'completed');
+        $stats = (clone $query)->selectRaw('COUNT(*) as attempts, SUM(CASE WHEN passed = 1 THEN 1 ELSE 0 END) as passed_count, SUM(CASE WHEN passed = 0 THEN 1 ELSE 0 END) as failed_count')->first();
+        $page = $query->with('course:id,title')->orderByDesc('submitted_at')->orderByDesc('id')->simplePaginate(30);
+        $attempts = collect($page->items())->map(function (TrainingTestAttempt $attempt): array {
+            $snapshot = $attempt->result_snapshot;
+            return [
+                'id' => $attempt->id,
+                'testId' => $attempt->training_test_id,
+                'title' => $attempt->test_title,
+                'courseTitle' => $attempt->course?->title,
+                'attemptNumber' => $attempt->attempt_number,
+                'earnedPoints' => $attempt->points_earned,
+                'totalPoints' => $attempt->points_total,
+                'score' => is_numeric($snapshot['score'] ?? null) ? (float) $snapshot['score'] : $attempt->score,
+                'passed' => $attempt->passed,
+                'passPercentage' => is_numeric($snapshot['passPercentage'] ?? null) ? (int) $snapshot['passPercentage'] : null,
+                'submittedAt' => $attempt->submitted_at?->toIso8601String(),
+            ];
+        })->values();
+        return $this->json(['attempts' => $attempts, 'total' => (int) $stats->attempts, 'passed' => (int) $stats->passed_count, 'failed' => (int) $stats->failed_count, 'page' => $page->currentPage(), 'hasMore' => $page->hasMorePages()])->header('Cache-Control', 'private, no-store');
     }
 
     private function completedAttempts(User $user, TrainingTest $test)
@@ -315,6 +377,8 @@ class TrainingAssessmentController extends Controller
         return [
             'attemptId' => $attempt->id,
             'attemptNumber' => (int) $attempt->attempt_number,
+            'submissionId' => $snapshot['submissionId'] ?? null,
+            'submittedAt' => $attempt->submitted_at?->toIso8601String(),
             'score' => is_numeric($snapshot['score'] ?? null) ? (float) $snapshot['score'] : (int) $attempt->score,
             'earnedPoints' => (int) $attempt->points_earned,
             'totalPoints' => (int) $attempt->points_total,
@@ -337,7 +401,7 @@ class TrainingAssessmentController extends Controller
         return [
             'testPassed' => (bool) $passed,
             'timeCompleted' => $course ? $this->trainingController->isModuleTimeComplete($course, $seconds) : false,
-            'courseCompleted' => $course ? $this->trainingController->isCourseCompleted($course, $seconds, (bool) $passed) : false,
+            'courseCompleted' => $course ? $this->trainingController->isCourseCompleted($course, $seconds, (bool) $passed, $user) : false,
         ];
     }
 
