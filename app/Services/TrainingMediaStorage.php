@@ -31,29 +31,51 @@ class TrainingMediaStorage
     ];
 
     /** @return array{path:string,mime_type:string} */
-    public function storeUploaded(UploadedFile $file, int $moduleId, string $type): array
+    public function storeUploaded(UploadedFile $file, int $moduleId, string $type, ?string $receiptStem = null): array
     {
-        $details = $this->inspect($file->getRealPath(), $file->getClientOriginalName(), $type);
-        $name = Str::uuid().'.'.$details['extension'];
-        $path = $file->storeAs('training/'.$moduleId, $name, 'public');
-        if (!$path) throw new \RuntimeException('The uploaded file could not be stored. Check Hostinger storage permissions.');
-
-        return ['path' => $path, 'mime_type' => $details['mime_type']];
+        return $this->storeAssembled($file->getRealPath(), $file->getClientOriginalName(), $moduleId, $type, $receiptStem);
     }
 
     /** @return array{path:string,mime_type:string} */
-    public function storeAssembled(string $temporaryPath, string $originalName, int $moduleId, string $type): array
+    public function storeAssembled(string $temporaryPath, string $originalName, int $moduleId, string $type, ?string $receiptStem = null): array
     {
         $details = $this->inspect($temporaryPath, $originalName, $type);
-        $path = 'training/'.$moduleId.'/'.Str::uuid().'.'.$details['extension'];
+        // Existing URLs never change. Only new operations use the receipt namespace.
+        $path = ($receiptStem ?? 'training/'.$moduleId.'/'.Str::uuid()).'.'.$details['extension'];
+        $disk = Storage::disk('public');
+        if ($disk->exists($path)) {
+            // A previous DB transaction may have failed after the new file was stored.
+            // Reuse only an exact byte match; never replace any existing object.
+            $existing = hash_file('sha256', $disk->path($path));
+            $incoming = hash_file('sha256', $temporaryPath);
+            if (!$existing || !$incoming || !hash_equals($existing, $incoming)) {
+                abort(409, 'The upload reference already contains different bytes. No existing file was changed.');
+            }
+            return ['path' => $path, 'mime_type' => $details['mime_type']];
+        }
+
+        // The configured public disk is local. Stage a unique file, then publish it
+        // only after verifying its complete size. All callers with receipt paths
+        // hold the module row lock; random legacy paths cannot collide in practice.
+        $staged = $path.'.'.Str::uuid().'.pending';
         $stream = fopen($temporaryPath, 'rb');
         if ($stream === false) throw new \RuntimeException('The assembled upload could not be opened.');
         try {
-            $stored = Storage::disk('public')->writeStream($path, $stream);
+            try {
+                $stored = $disk->writeStream($staged, $stream);
+            } finally {
+                fclose($stream);
+            }
+            if (!$stored || $disk->size($staged) !== filesize($temporaryPath)) {
+                throw new \RuntimeException('The uploaded file could not be stored completely.');
+            }
+            if ($disk->exists($path) || !$disk->move($staged, $path)) {
+                throw new \RuntimeException('The new upload could not be published safely.');
+            }
         } finally {
-            fclose($stream);
+            // Clean only this operation's unique temporary file, not a published file.
+            if ($disk->exists($staged)) $disk->delete($staged);
         }
-        if (!$stored) throw new \RuntimeException('The uploaded file could not be stored. Check Hostinger storage permissions.');
 
         return ['path' => $path, 'mime_type' => $details['mime_type']];
     }
