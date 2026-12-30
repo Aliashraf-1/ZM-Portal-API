@@ -206,6 +206,13 @@ class ProgressController extends Controller
         $resourceSeconds = $resource
             ? $this->trainingController->resourceSeconds($user, $resource)
             : null;
+        $sectionCompleted = null;
+        if ($section) {
+            $sectionCompleted = $sectionSeconds >= (int) $section->estimated_minutes * 60;
+            foreach ($section->resources as $item) {
+                if (!$this->trainingController->resourceCompleted($user, $item)) { $sectionCompleted = false; break; }
+            }
+        }
         $totalSeconds = (int) TrainingProgress::query()->where('user_id', $user->id)->sum('seconds_spent');
         $testPassed = (bool) TrainingProgress::query()
             ->where('user_id', $user->id)->where('course_id', $course->id)->where('scope_key', 'course')->value('test_passed');
@@ -218,8 +225,10 @@ class ProgressController extends Controller
             'creditedSeconds' => $creditedSeconds,
             'sectionSlug' => $section?->slug,
             'sectionSeconds' => $sectionSeconds,
+            'sectionCompleted' => $sectionCompleted,
             'resourceId' => $resource?->id,
             'resourceSeconds' => $resourceSeconds,
+            'resourceCompleted' => $resource ? $this->trainingController->resourceCompleted($user, $resource) : null,
             'totalTrainingSeconds' => $totalSeconds,
             'timeCompleted' => $courseSeconds >= (int) $course->estimated_minutes * 60,
             'testPassed' => $testPassed,
