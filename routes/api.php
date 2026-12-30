@@ -45,6 +45,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
     Route::post('/training/tests/{testId}/submit', [TrainingAssessmentController::class, 'submitById'])->whereNumber('testId');
     Route::get('/training/history', [TrainingController::class, 'history']);
     Route::get('/training/progress', [ProgressController::class, 'index']);
+    Route::post('/training/resources/{resourceId}/position', [ProgressController::class, 'videoPosition'])->whereNumber('resourceId')->middleware('throttle:120,1');
     Route::post('/training/progress/heartbeat', [ProgressController::class, 'heartbeat'])->middleware('throttle:120,1');
 
     Route::post('/applications', [ApplicationController::class, 'store']);
