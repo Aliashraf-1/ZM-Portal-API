@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\TrainingActivityEvent;
 use App\Models\TrainingCourse;
 use App\Models\TrainingProgress;
 use App\Models\TrainingResource;
@@ -217,6 +218,91 @@ class TrainingController extends Controller
         // Preserve the existing total counter, including time on inactive courses.
         $totalSeconds = (int) $user->trainingProgress()->sum('seconds_spent');
         return response()->json(['courses' => $result, 'totalTrainingSeconds' => $totalSeconds]);
+    }
+
+    /**
+     * Read the user's own existing progress and activity. No heartbeat or
+     * synthetic completion record is created by opening this history page.
+     */
+    public function history(Request $request): JsonResponse
+    {
+        $user = $request->user();
+        $admin = $this->isAdmin($user);
+        $courses = TrainingCourse::query()->where('is_active', true)
+            ->with(['resources', 'subsections.resources'])
+            ->orderBy('sort_order')->orderBy('id')->get()
+            ->filter(fn (TrainingCourse $course): bool => $this->courseAccessible($user, $course))->values();
+        $rowsByCourse = $this->progressRows($user, $courses);
+        $courseNames = $courses->pluck('title', 'id')->all();
+        $sectionNames = [];
+        $resourceNames = [];
+        $documents = [];
+        $previousTimeComplete = true;
+
+        foreach ($courses as $course) {
+            $rows = $rowsByCourse->get($course->id, collect());
+            $unlocked = $admin || $previousTimeComplete;
+            $previousTimeComplete = $previousTimeComplete && $this->isModuleTimeComplete($course, (int) $rows->sum('seconds_spent'));
+            if (!$unlocked) continue;
+            $resources = $course->resources;
+            foreach ($course->subsections as $section) {
+                if (!$section->is_active || (!$admin && !$this->sectionAccessible($user, $section->setRelation('course', $course)))) continue;
+                $sectionNames[$section->id] = $section->title;
+                $resources = $resources->concat($section->resources);
+            }
+            $byResource = $rows->whereNotNull('resource_id')->groupBy('resource_id');
+            foreach ($resources as $resource) {
+                $resourceNames[$resource->id] = $resource->title;
+                if ($resource->type !== 'pdf') continue;
+                $resourceRows = $byResource->get($resource->id, collect());
+                $seconds = (int) $resourceRows->sum('seconds_spent');
+                $required = max(0, (int) $resource->required_minutes * 60);
+                $complete = $required > 0 && $seconds >= $required;
+                $recordedCompletion = $complete ? $resourceRows->pluck('completed_at')->filter()->sort()->first() : null;
+                $lastActivity = $resourceRows->pluck('last_activity_at')->filter()->sortDesc()->first();
+                $documents[] = [
+                    'id' => $resource->id,
+                    'title' => $resource->title,
+                    'courseSlug' => $course->slug,
+                    'courseTitle' => $course->title,
+                    'sectionTitle' => $sectionNames[$resource->subsection_id] ?? null,
+                    'seconds' => $seconds,
+                    'requiredSeconds' => $required,
+                    'status' => $required === 0 ? 'reference' : ($complete ? 'completed' : ($seconds > 0 ? 'in_progress' : 'pending')),
+                    'recordedCompletionAt' => $recordedCompletion?->toIso8601String(),
+                    'lastActivityAt' => $lastActivity?->toIso8601String(),
+                ];
+            }
+        }
+
+        // Keep role-hidden section and resource titles out of the result even
+        // when the user previously had another role. No historic records change.
+        $events = TrainingActivityEvent::query()->where('user_id', $user->id)
+            ->whereIn('course_id', array_keys($courseNames))
+            ->where(fn ($query) => $query->whereNull('subsection_id')->orWhereIn('subsection_id', array_keys($sectionNames)))
+            ->where(fn ($query) => $query->whereNull('resource_id')->orWhereIn('resource_id', array_keys($resourceNames)));
+        $recent = (clone $events)->orderByDesc('created_at')->orderByDesc('id')->simplePaginate(30);
+        $trend = (clone $events)->where('created_at', '>=', now()->subDays(29)->startOfDay())
+            ->selectRaw('DATE(created_at) as activity_date, SUM(seconds_credited) as credited_seconds')
+            ->groupByRaw('DATE(created_at)')->orderBy('activity_date')->get()
+            ->map(fn ($event) => ['date' => $event->activity_date, 'seconds' => (int) $event->credited_seconds])->values();
+
+        return response()->json([
+            'documents' => $documents,
+            'activity' => collect($recent->items())->map(fn (TrainingActivityEvent $event): array => [
+                'id' => $event->id,
+                'courseTitle' => $courseNames[$event->course_id] ?? null,
+                'sectionTitle' => $sectionNames[$event->subsection_id] ?? null,
+                'resourceTitle' => $resourceNames[$event->resource_id] ?? null,
+                'eventType' => $event->event_type,
+                'seconds' => $event->seconds_credited,
+                'at' => $event->created_at?->toIso8601String(),
+            ])->values(),
+            'page' => $recent->currentPage(),
+            'hasMore' => $recent->hasMorePages(),
+            'trend' => $trend,
+            'trendTimezone' => config('app.timezone', 'UTC'),
+        ], 200, ['Cache-Control' => 'private, no-store'], JSON_INVALID_UTF8_SUBSTITUTE);
     }
 
     public function isUnlocked(User $user, TrainingCourse $course): bool
