@@ -382,4 +382,49 @@ class AssessmentRegressionTest extends TestCase
         $this->question($test);
         $this->getJson("/api/training/tests/{$test->id}")->assertForbidden();
     }
+
+    public function test_assessment_waits_for_mandatory_resources_and_recovers_same_submission_without_new_attempt(): void
+    {
+        $user = $this->learner();
+        $course = $this->course(['estimated_minutes' => 0]);
+        $section = $this->section($course);
+        $pdf = $this->resource($course, ['type' => 'pdf', 'subsection_id' => $section->id, 'required_minutes' => 1]);
+        $test = $this->testFor($course, ['max_attempts' => 1, 'show_answers_after_submit' => false]);
+        $question = $this->question($test);
+        $id = (string) \Illuminate\Support\Str::uuid();
+        $payload = ['answers' => [$question->id => 'Alpha'], 'submission_id' => $id];
+        $endpoint = "/api/training/tests/{$test->id}";
+        $this->getJson($endpoint)->assertForbidden();
+        $this->postJson($endpoint.'/submit', $payload)->assertForbidden();
+        $this->getJson("/api/training/courses/{$course->slug}")->assertOk()
+            ->assertJsonPath('course.test.isAvailable', false)->assertJsonPath('course.test.questions', []);
+        TrainingProgress::create(['user_id' => $user->id, 'course_id' => $course->id, 'resource_id' => $pdf->id,
+            'subsection_id' => $section->id, 'scope_key' => 'resource:'.$pdf->id, 'seconds_spent' => 60]);
+        $first = $this->postJson($endpoint.'/submit', $payload)->assertOk()->assertJsonPath('result.passed', true)
+            ->assertJsonPath('result.submissionId', $id)->assertJsonPath('result.attemptsRemaining', 0)->json('result.attemptId');
+        $before = DB::table('training_test_attempts')->first();
+        $this->postJson($endpoint.'/submit', $payload)->assertOk()->assertJsonPath('result.attemptId', $first);
+        $this->getJson($endpoint.'/submissions/'.$id)->assertOk()->assertJsonPath('result.attemptId', $first);
+        $this->postJson($endpoint.'/submit', ['submission_id' => $id, 'answers' => [$question->id => 'Beta']])->assertConflict();
+        $this->assertDatabaseCount('training_test_attempts', 1);
+        $this->assertEquals($before, DB::table('training_test_attempts')->first());
+        $this->getJson('/api/training/assessment-history')->assertOk()->assertJsonPath('total', 1)
+            ->assertJsonPath('attempts.0.id', $first)->assertJsonMissingPath('attempts.0.questions');
+        $this->learner();
+        $this->getJson('/api/training/assessment-history')->assertOk()->assertJsonPath('total', 0);
+    }
+
+    public function test_resource_test_requires_its_own_reading_time_not_just_an_unlocked_card(): void
+    {
+        $user = $this->learner();
+        $course = $this->course();
+        $pdf = $this->resource($course, ['type' => 'pdf', 'required_minutes' => 1]);
+        $test = $this->testFor($course, ['placement_type' => 'resource', 'resource_id' => $pdf->id]);
+        $question = $this->question($test);
+        $this->getJson("/api/training/tests/{$test->id}")->assertForbidden();
+        $this->postJson("/api/training/tests/{$test->id}/submit", ['answers' => [$question->id => 'Alpha']])->assertForbidden();
+        TrainingProgress::create(['user_id' => $user->id, 'course_id' => $course->id, 'resource_id' => $pdf->id, 'scope_key' => 'resource:'.$pdf->id, 'seconds_spent' => 60]);
+        $this->getJson("/api/training/tests/{$test->id}")->assertOk();
+    }
+
 }
