@@ -86,6 +86,14 @@ class ProgressController extends Controller
             // Serialize credits for one learner across tabs, resources, and modules.
             // A second overlapping request cannot credit the same elapsed interval.
             User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
+            // Recheck after the learner lock; a role/eligibility change must not credit a stale scope.
+            $freshUser = User::query()->findOrFail($user->id);
+            $this->trainingController->resetAccessCache();
+            if ($freshUser->role !== 'admin') {
+                abort_unless($this->trainingController->isUnlocked($freshUser, $course), 403, 'This training is locked.');
+                if ($section) abort_unless($this->trainingController->sectionAccessible($freshUser, $section), 403, 'This section is not available.');
+                if ($resource) abort_unless($this->trainingController->isResourceUnlocked($freshUser, $resource), 403, 'This resource is locked.');
+            }
             $now = now();
             $lastActivity = TrainingProgress::query()
                 ->where('user_id', $user->id)
@@ -118,7 +126,7 @@ class ProgressController extends Controller
                 }
             }
 
-            if ($section) {
+            if ($section && !$resource) {
                 $sectionSeconds = TrainingProgress::query()
                     ->where('user_id', $user->id)
                     ->where('course_id', $course->id)
@@ -137,7 +145,7 @@ class ProgressController extends Controller
                 ['user_id' => $user->id, 'course_id' => $course->id, 'scope_key' => 'course'],
                 ['subsection_id' => null, 'resource_id' => null, 'seconds_spent' => 0],
             );
-            $isCompleted = $this->trainingController->isCourseCompleted($course, $courseSeconds, (bool) $courseRow->test_passed);
+            $isCompleted = $this->trainingController->isCourseCompleted($course, $courseSeconds, (bool) $courseRow->test_passed, $user);
             $courseRow->forceFill([
                 'completed_at' => $isCompleted ? ($courseRow->completed_at ?: $now) : $courseRow->completed_at,
                 'last_activity_at' => $now,
@@ -165,7 +173,7 @@ class ProgressController extends Controller
         $totalSeconds = (int) TrainingProgress::query()->where('user_id', $user->id)->sum('seconds_spent');
         $testPassed = (bool) TrainingProgress::query()
             ->where('user_id', $user->id)->where('course_id', $course->id)->where('scope_key', 'course')->value('test_passed');
-        $courseCompleted = $this->trainingController->isCourseCompleted($course, $courseSeconds, $testPassed);
+        $courseCompleted = $this->trainingController->isCourseCompleted($course, $courseSeconds, $testPassed, $user);
         PortalApplication::where('user_id', $user->id)->update(['total_training_seconds' => $totalSeconds]);
 
         return response()->json([
