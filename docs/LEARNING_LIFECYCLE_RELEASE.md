@@ -12,20 +12,19 @@
 - Learners can browse their historical completed attempts with authorized question review, and see genuine video/PDF counters and recorded activity.
 - Assessment grading continues to use the existing single-choice, true/false and short-answer modes and weighted exact passing comparison.
 
-## Deployment gate — do not merge into auto-deploy main yet
+## Deployment and targeted schema preparation
 
-The only new schema operation is the additive migration:
+The owner has explicitly requested deployment through the existing GitHub main / Hostinger automatic rollout and stated that there is no production data yet. Backup and authenticated hosting verification remain unavailable to the GitHub integration. No destructive command is authorized.
 
-`database/migrations/2026_12_30_100000_create_training_video_progress_table.php`
+The only new schema is `training_video_progress`. The fixed initializer in `app/Services/VideoProgressSchema.php` creates that table only if absent, verifies its columns and unique key, and uses a database-scoped advisory lock on MySQL/MariaDB. It never runs unrelated migrations, alters existing tables, writes the migration ledger, or rewrites existing progress/media. A malformed preexisting table fails safely instead of being silently repaired.
 
-It creates `training_video_progress` and does not backfill or modify existing records. Do not run blanket migrations: earlier migration files include historical record updates. The new release health check intentionally reports unavailable until this table exists. The existing application must continue serving until the database and both storage-disk backups have been verified, and a pre-change baseline recorded.
-
-1. Record exact current deployed frontend/backend commits and verify recoverable backups of DB, uploads on both disks and configuration. Restore-test only in isolation. Record representative historical resource paths, checksums, progress and attempt IDs and values.
-2. Stage the approved backend release in an isolated staging checkout using its existing configuration; run the new migration on the staging database only and run the automated suites plus authenticated tests with isolated fixtures.
-3. After backup and baseline verification, stage the new migration file with the production application's existing configuration and apply **only that file** from the approved checkout: `php artisan migrate --path=database/migrations/2026_12_30_100000_create_training_video_progress_table.php --force`. Confirm that the new table exists and no other migration ran.
-4. Publish backend code first and verify `php artisan portal:health` and `/api/health` report `2026-12-30-learning-lifecycle`, then publish the matching frontend code. Coordinate the brief transition: older clients cannot send the new required video interval payload, so users must refresh. Confirm the proxy forwards the playback cookie and byte-range responses.
-5. Test authenticated viewing and reading, real uploaded video playback, exact saved position, repeated playback and seek behavior, locked resources, assessment receipt recovery, and user history. Verify old resource paths/bytes and historical progress/attempts against the baseline.
-6. Roll back code only if needed (frontend then backend). Leave the new table, existing database and uploads intact; its destructive down migration is deliberately disabled. Never restore an old production snapshot as routine code rollback.
+- The configured-production Composer install hook runs `php artisan portal:prepare-video-progress --if-configured` after package discovery.
+- If Hostinger only pulls the repository and does not execute Composer, a successful administrator login or a validated and authorized video-progress write runs the same idempotent initializer. No anonymous request or health check initializes schema. Login remains available if preparation fails.
+- The one-file Laravel migration is also idempotent: an operator may apply it later to register it normally. Do not run blanket migrations, as historical migrations contain backfills.
+- If the database account cannot create the new table, the video write returns a controlled 503. An authorized hosting operator must then run `php artisan portal:prepare-video-progress` (or the exact migration `php artisan migrate --path=database/migrations/2026_12_30_100000_create_training_video_progress_table.php --force`) using the existing configured database. No privilege escalation or database reset is required or attempted by the application.
+- Deploy the backend first, followed by the frontend. The public health endpoint is read-only and reports the release marker; it may report unavailable until the new table is initialized. Existing frontend clients should refresh to use the interval protocol.
+- Preserve the existing environment, application key, storage disks, uploads and all existing records. Verify actual Hostinger rollout, readiness, authenticated PDF/video viewing, assessment receipts and historical records in the live environment.
+- Roll back code only (frontend then backend); leave the new table and all existing storage/data intact. The destructive down migration is deliberately disabled.
 
 ## Important limitations and outstanding scope
 
