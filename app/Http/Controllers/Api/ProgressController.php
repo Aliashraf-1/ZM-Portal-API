@@ -9,6 +9,10 @@ use App\Models\TrainingCourse;
 use App\Models\TrainingProgress;
 use App\Models\TrainingResource;
 use App\Models\User;
+use App\Models\TrainingVideoProgress;
+use App\Services\VideoIntervalCredit;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Validation\ValidationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -24,6 +28,22 @@ class ProgressController extends Controller
         return $this->trainingController->progress($request);
     }
 
+    /** Save position only, without awarding learning time or changing older progress. */
+    public function videoPosition(Request $request, int $resourceId): JsonResponse
+    {
+        $data = $request->validate(['position_ms' => ['required', 'integer', 'min:0', 'max:7200000']]);
+        abort_unless(Schema::hasTable('training_video_progress'), 503, 'Video tracking is not ready.');
+        $resource = TrainingResource::with(['course', 'subsection'])->findOrFail($resourceId);
+        abort_unless($resource->type === 'video', 404);
+        DB::transaction(function () use ($request, $resource, $data): void {
+            $user = User::query()->whereKey($request->user()->id)->lockForUpdate()->firstOrFail();
+            $this->trainingController->resetAccessCache();
+            abort_unless($this->trainingController->isResourceUnlocked($user, $resource), 403, 'This video is locked.');
+            app(VideoIntervalCredit::class)->credit($user, $resource, [], (int) $data['position_ms'], 0);
+        }, 3);
+        return response()->json(['saved' => true], 200, ['Cache-Control' => 'private, no-store']);
+    }
+
     public function heartbeat(Request $request): JsonResponse
     {
         $data = $request->validate([
@@ -31,6 +51,10 @@ class ProgressController extends Controller
             'subsection_slug' => ['nullable', 'string'],
             'resource_id' => ['nullable', 'integer', 'exists:training_resources,id'],
             'seconds' => ['required', 'integer', 'min:1', 'max:120'],
+            'video_intervals' => ['sometimes', 'array', 'max:120'],
+            'video_intervals.*.start' => ['required', 'integer', 'min:0', 'max:7200000'],
+            'video_intervals.*.end' => ['required', 'integer', 'min:1', 'max:7200000'],
+            'video_position_ms' => ['sometimes', 'integer', 'min:0', 'max:7200000'],
         ]);
 
         /** @var User $user */
@@ -75,6 +99,15 @@ class ProgressController extends Controller
             }
         }
 
+        if ($resource?->type === 'video') {
+            abort_unless(Schema::hasTable('training_video_progress'), 503, 'Video tracking is not ready on this server. Contact an administrator.');
+            if (!isset($data['video_intervals'], $data['video_position_ms'])) {
+                throw ValidationException::withMessages(['video_intervals' => ['Refresh the learning page to use the current video progress protocol.']]);
+            }
+        } elseif (isset($data['video_intervals']) || isset($data['video_position_ms'])) {
+            throw ValidationException::withMessages(['video_intervals' => ['Video playback data must belong to a video resource.']]);
+        }
+
         // Scope keys: course, section:{slug}, resource:{id}
         $scopeKey = $resource
             ? 'resource:'.$resource->id
@@ -102,6 +135,9 @@ class ProgressController extends Controller
                 ? max(0, min(120, $now->timestamp - strtotime((string) $lastActivity)))
                 : 1;
             $creditedSeconds = min((int) $data['seconds'], $elapsed);
+            if ($resource?->type === 'video') {
+                $creditedSeconds = app(VideoIntervalCredit::class)->credit($freshUser, $resource, $data['video_intervals'], (int) $data['video_position_ms'], $creditedSeconds);
+            }
 
             $row = TrainingProgress::query()->firstOrCreate(
                 ['user_id' => $user->id, 'course_id' => $course->id, 'scope_key' => $scopeKey],
