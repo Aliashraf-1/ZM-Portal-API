@@ -259,6 +259,123 @@ class AiAssessmentController extends Controller
         return $this->json(['job'=>$this->summary($job)],$error?$error->status:200);
     }
 
+    /** Extend an unpublished generated draft without replacing any existing question.
+     * This operation is idempotent; provider work is subsequently done by step(). */
+    public function extend(Request $request,string $id): JsonResponse
+    {
+        $job=$this->owned($request,$id);$max=AiAssessmentSettings::limits()['maxQuestions'];
+        $data=$request->validate([
+            'extension_id'=>'required|uuid','count'=>'required|integer|min:1|max:'.$max,
+            'distribution'=>'required|array:'.implode(',',AiAssessmentSettings::TYPES),
+            'distribution.*'=>'required|integer|min:0|max:'.$max,'points_per_question'=>'required|integer|min:1|max:100',
+        ]);
+        if(array_sum($data['distribution'])!==(int)$data['count'])$this->invalid('distribution','The additional distribution must equal its question count.');
+        $reference=strtolower($data['extension_id']);
+        $job=DB::transaction(function()use($job,$data,$max,$reference){
+            User::whereKey($job->user_id)->lockForUpdate()->firstOrFail();
+            $job=Job::whereKey($job->id)->lockForUpdate()->firstOrFail();
+            $state=$job->state;
+            if(isset($state['extensions'][$reference]))return $job;
+            abort_unless($job->status==='complete'&&$job->test_id,409,'Finish the original generation first.');
+            abort_if(!empty($state['revision_lease'])&&($state['revision_until']??0)>time(),409,'A question regeneration is in progress.');
+            $module=TrainingCourse::whereKey($job->course_id)->lockForUpdate()->firstOrFail();
+            $test=TrainingTest::whereKey($job->test_id)->lockForUpdate()->with('questions')->firstOrFail();
+            abort_unless(!$test->isPublished()&&! \App\Models\TrainingTestAttempt::where('training_test_id',$test->id)->exists(),409,'Only an unpublished draft with no attempts can be extended.');
+            $count=$test->questions->count();$total=(int)$test->questions->sum('points');
+            if($count+(int)$data['count']>$max||$total+(int)$data['count']*(int)$data['points_per_question']>65535)$this->invalid('count','The extended draft exceeds the configured count or total marks limit.');
+            $plan=[];$completed=[];$slot=0;
+            foreach($test->questions as $question){
+                $slot++;
+                $plan[]=['slot'=>$slot,'type'=>$question->question_type,'points'=>$question->points];
+                $completed[$slot]=$question->id;
+            }
+            // Existing questions retain IDs, content, points and sort order.
+            $slot=max($slot,(int)$test->questions->max('sort_order'));
+            $dist=$data['distribution'];
+            do {
+                $added=false;
+                foreach(AiAssessmentSettings::TYPES as $type){
+                    if(($dist[$type]??0)<1)continue;
+                    $dist[$type]--;$added=true;$slot++;
+                    $plan[]=['slot'=>$slot,'type'=>$type,'points'=>(int)$data['points_per_question']];
+                }
+            }while($added);
+            $settings=$job->settings;
+            $settings['count']=$count+(int)$data['count'];
+            $settings['total_marks']=$total+(int)$data['count']*(int)$data['points_per_question'];
+            $settings['max_calls']+=(int)ceil($data['count']/$settings['batch_size'])*3+5;
+            $state['completed']=$completed;
+            $state['extensions'][$reference]=['count'=>(int)$data['count'],'at'=>now()->toIso8601String()];
+            $state['message']='Additional questions planned. Resume generation to save them.';
+            $metadata=$test->aiSettings();$metadata['requested_count']=$settings['count'];$metadata['requested_marks']=$settings['total_marks'];
+            $test->update(['published_snapshot'=>$metadata]);
+            $job->update(['settings'=>$settings,'plan'=>$plan,'state'=>$state,'status'=>'ready']);
+            return $job;
+        },3);
+        return $this->json(['job'=>$this->summary($job)]);
+    }
+
+    /** Explicit administrator action. Only a new, unpublished draft question can
+     * be replaced, and its prior data is retained in the generation audit state. */
+    public function regenerate(Request $request,string $id,AiAssessmentProvider $provider): JsonResponse
+    {
+        $job=$this->owned($request,$id);
+        $data=$request->validate(['question_id'=>'required|integer|min:1','revision_id'=>'required|uuid']);
+        try{AiAssessmentSettings::provider();}catch(AiGenerationException $e){return $this->failure($e);}
+        $reference=strtolower($data['revision_id']);
+        $claim=DB::transaction(function()use($job,$data,$reference){
+            User::whereKey($job->user_id)->lockForUpdate()->firstOrFail();
+            $job=Job::whereKey($job->id)->lockForUpdate()->firstOrFail();
+            $state=$job->state;$settings=$job->settings;
+            if(isset($state['revisions'][$reference]))return ['job'=>$job,'lease'=>null];
+            abort_unless($job->status==='complete'&&$job->test_id,409,'Finish generation before replacing a draft question.');
+            abort_if(!empty($state['revision_lease'])&&($state['revision_until']??0)>time(),409,'Another question regeneration is running.');
+            $test=TrainingTest::whereKey($job->test_id)->lockForUpdate()->with('questions')->firstOrFail();
+            abort_unless(!$test->isPublished()&&!\App\Models\TrainingTestAttempt::where('training_test_id',$test->id)->exists(),409,'Published or attempted assessments cannot be regenerated in place.');
+            $question=$test->questions->firstWhere('id',(int)$data['question_id']);abort_unless($question,404);
+            $today=now()->toDateString();$calls=0;
+            foreach(Job::where('user_id',$job->user_id)->where('updated_at','>=',now()->startOfDay())->cursor() as $item)$calls+=(int)($item->state['call_dates'][$today]??0);
+            abort_if($calls>=AiAssessmentSettings::limits()['dailyCalls']||($state['calls']??0)>=$settings['max_calls']||count($state['revisions']??[])>=100,429,'AI call or revision budget reached.');
+            $lease=(string)Str::uuid();
+            $state['revision_lease']=$lease;$state['revision_until']=time()+180;
+            $state['calls']++;$state['call_dates'][$today]=($state['call_dates'][$today]??0)+1;$state['unknown_usage_calls']++;
+            $job->update(['state'=>$state]);
+            $all=$job->sources;$start=($state['calls']-1)%count($all);$sources=[];$length=0;
+            for($i=0;$i<count($all);$i++){$source=$all[($start+$i)%count($all)];if($length+mb_strlen($source['text'])>24000)break;$sources[]=$source;$length+=mb_strlen($source['text']);}
+            $previous=$test->questions->pluck('question')->all();$avoid=[$question->question];$chars=mb_strlen($question->question);
+            foreach(array_reverse($previous) as $stem){if($stem===$question->question)continue;if($chars+mb_strlen($stem)>16000)break;$avoid[]=$stem;$chars+=mb_strlen($stem);}
+            return ['job'=>$job,'lease'=>$lease,'original'=>$question->getRawOriginal(),'question_id'=>$question->id,
+                'slots'=>[['slot'=>1,'type'=>$question->question_type,'points'=>$question->points]],'sources'=>$sources,'previous'=>$avoid];
+        },3);
+        if(!$claim['lease'])return $this->json(['job'=>$this->summary($claim['job'])]);
+        $generated=null;$error=null;
+        try{$generated=$provider->questions($claim['slots'],$claim['sources'],$claim['job']->settings,$claim['previous']);}
+        catch(AiGenerationException $e){$error=$e;}
+        catch(\Throwable){$error=new AiGenerationException('Regeneration interrupted. The original question is unchanged.',502,'ai_unavailable');}
+        $outcome=DB::transaction(function()use($claim,$generated,$error,$reference){
+            $job=Job::whereKey($claim['job']->id)->lockForUpdate()->firstOrFail();$state=$job->state;
+            if(($state['revision_lease']??null)!==$claim['lease'])return ['job'=>$job,'status'=>409,'message'=>'Regeneration lease expired.'];
+            unset($state['revision_lease'],$state['revision_until']);
+            if($generated&&$generated['tokens']!==null){$state['unknown_usage_calls']=max(0,$state['unknown_usage_calls']-1);$state['input_tokens']+=$generated['tokens']['input'];$state['output_tokens']+=$generated['tokens']['output'];}
+            $candidate=$generated['questions'][1]??null;
+            $test=$job->test_id?TrainingTest::whereKey($job->test_id)->lockForUpdate()->with('questions')->first():null;
+            $question=$test?->questions->firstWhere('id',$claim['question_id']);
+            $safe=$job->status==='complete'&&$test&&!$test->isPublished()&&$question&&$question->getRawOriginal()===$claim['original']&&!\App\Models\TrainingTestAttempt::where('training_test_id',$test->id)->exists();
+            if($error||!$candidate||!$safe||AiAssessmentProvider::duplicate($candidate['question'],$test?->questions->pluck('question')->all()??[])){
+                $message=$error?->getMessage()??'No valid unique replacement was saved. The original question is unchanged.';
+                $state['message']=$message;$job->update(['state'=>$state]);
+                return ['job'=>$job,'status'=>$error?->status??409,'message'=>$message];
+            }
+            $state['revisions'][$reference]=['question_id'=>$question->id,'before'=>$question->only(['question','question_type','options','correct_answer','points','sort_order']),'at'=>now()->toIso8601String()];
+            unset($candidate['sort_order']); // preserve the administrator's ordering
+            $question->fill($candidate)->save();
+            $state['message']='Selected draft question regenerated. Review the new answer and source evidence.';
+            $job->update(['state'=>$state]);
+            return ['job'=>$job,'status'=>200,'message'=>$state['message']];
+        },3);
+        return $this->json(['job'=>$this->summary($outcome['job']),'message'=>$outcome['message']],$outcome['status']);
+    }
+
     private function owned(Request $request,string $id): Job
     {
         abort_unless(Str::isUuid($id)&&Schema::hasTable(AiAssessmentSchema::TABLE),404);
