@@ -213,4 +213,39 @@ class AiAssessmentEngineRegressionTest extends TestCase
         $this->assertDatabaseCount('training_tests',0);
     }
 
+    public function test_section_test_requires_its_own_learning_time_and_is_serialized_without_answers(): void
+    {
+        $this->fakeProvider();
+        $section=$this->module->subsections()->create(['slug'=>'ai-section','title'=>'Section fixture','content'=>'Verify ownership before making a payment. Record site visits and keep transaction evidence. Explain the risks of incomplete verification.','is_active'=>true,'estimated_minutes'=>1]);
+        $pdf=$this->module->allResources()->create(['type'=>'pdf','source'=>'url','title'=>'Section reading','url'=>'https://example.test/lesson.pdf','subsection_id'=>$section->id,'required_minutes'=>1]);
+        $id=$this->start(['count'=>1,'distribution'=>['multiple_choice'=>1],'placement_type'=>'section','section_id'=>$section->id,'include_section_text'=>true]);
+        $job=$this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->json('job');
+        $testId=$job['test_id'];
+        $this->putJson('/api/admin/training-tests/'.$testId,['is_published'=>true])->assertOk();
+        $learner=User::create(['name'=>'Section learner','email'=>'section-ai@example.test','password'=>'test-only','role'=>'user']);
+        Sanctum::actingAs($learner);
+        $this->getJson('/api/training/tests/'.$testId)->assertForbidden();
+        $this->getJson('/api/training/courses/'.$this->module->slug)->assertOk()->assertJsonPath('course.sections.0.tests.0.isAvailable',false)->assertJsonCount(0,'course.sections.0.tests.0.questions');
+        \App\Models\TrainingProgress::create(['user_id'=>$learner->id,'course_id'=>$this->module->id,'subsection_id'=>$section->id,'resource_id'=>$pdf->id,'scope_key'=>'resource:'.$pdf->id,'seconds_spent'=>60]);
+        $this->getJson('/api/training/tests/'.$testId)->assertOk()->assertJsonCount(1,'test.questions')->assertJsonMissingPath('test.questions.0.correct_answer');
+    }
+
+    public function test_scanned_source_uses_optional_ocr_without_modifying_uploaded_bytes(): void
+    {
+        $bytes=file_get_contents(__DIR__.'/../Fixtures/generation-no-text.pdf');
+        $resource=$this->module->allResources()->create(['type'=>'pdf','source'=>'upload','title'=>'Scanned learning material','file_path'=>'training/ocr-fixture.pdf','storage_disk'=>'public']);
+        Storage::disk('public')->put($resource->file_path,$bytes);
+        $payload=$this->payload(['count'=>1,'distribution'=>['multiple_choice'=>1],'custom_material'=>null,'source_resource_ids'=>[$resource->id]]);
+        $endpoint='/api/admin/training-modules/'.$this->module->id.'/ai-jobs';
+        $this->postJson($endpoint,$payload)->assertUnprocessable();
+        config(['services.openai.ocr_enabled'=>true]);
+        $ocr=\Mockery::mock(\App\Services\AiPdfOcr::class);
+        $ocr->shouldReceive('extract')->once()->with($bytes)->andReturn('Verify ownership before making a payment. Record site visits and keep transaction evidence. Explain the risks of incomplete verification.');
+        $this->app->instance(\App\Services\AiPdfOcr::class,$ocr);
+        $id=$this->postJson($endpoint,$payload)->assertCreated()->json('job.id');
+        $this->fakeProvider();
+        $this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->assertJsonPath('job.generated',1);
+        $this->assertSame($bytes,Storage::disk('public')->get($resource->file_path));
+    }
+
 }
