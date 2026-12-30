@@ -74,7 +74,7 @@ class TrainingAssessmentController extends Controller
     private function validatedAnswers(Request $request): array
     {
         $data = $request->validate([
-            'answers' => ['required', 'array', 'min:1'],
+            'answers' => ['required', 'array', 'min:1', 'max:500'],
             'answers.*' => ['required', 'string', 'max:4000'],
         ]);
 
@@ -109,11 +109,20 @@ class TrainingAssessmentController extends Controller
                 throw new HttpResponseException($this->json(['message' => $message], 409));
             }
 
-            $attemptsUsed = $this->completedAttempts($user, $test)->count();
+            if ($this->completedAttempts($user, $test)->where('status','pending_review')->exists()) {
+                throw new HttpResponseException($this->json(['message'=>'A saved attempt is awaiting manual review.'],409));
+            }
+            $attemptsUsed = $this->countedAttempts($user, $test)->count();
             if ($test->attemptLimit() !== null && $attemptsUsed >= $test->attemptLimit()) {
                 throw new HttpResponseException($this->json(['message' => 'You have used all the attempts allowed for this test.'], 409));
             }
-            $number = (int) TrainingTestAttempt::query()->where('user_id', $user->id)
+            $active = null;
+            if ($test->durationMinutes()) {
+                $active = $this->activeAttempt($user,$test);
+                if (!$active || ($active->result_snapshot['deadline']??0) <= time()) throw ValidationException::withMessages(['answers'=>['Start a timed attempt before submitting, and submit before its deadline.']]);
+                if (($active->result_snapshot['fingerprint']??'') !== $this->fingerprint($test)) throw ValidationException::withMessages(['answers'=>['The published test changed during this timed attempt. Contact your administrator.']]);
+            }
+            $number = $active ? $active->attempt_number : (int) TrainingTestAttempt::query()->where('user_id', $user->id)
                 ->where('training_test_id', $test->id)->max('attempt_number') + 1;
             if ($number > 65535) {
                 throw new HttpResponseException($this->json(['message' => 'The attempt limit for this test has been reached. Contact an administrator.'], 409));
@@ -129,11 +138,17 @@ class TrainingAssessmentController extends Controller
             $effective = [];
             $results = [];
             $earnedPoints = 0;
+            $requiresReview = false;
             $totalPoints = (int) $test->questions->sum('points');
 
             foreach ($test->questions as $question) {
                 $qid = (string) $question->id;
                 $submitted = isset($answers[$qid]) ? trim($answers[$qid]) : '';
+                if ($submitted !== '') {
+                    $canonical = $question->canonicalSubmission($submitted);
+                    if ($canonical === null) throw ValidationException::withMessages(['answers.'.$qid=>['Choose a valid answer or selection for this question.']]);
+                    $submitted=$canonical;
+                }
                 if (array_key_exists($qid, $frozen)) {
                     if ($submitted !== '' && $question->normalizeAnswer($submitted) !== $question->normalizeAnswer($frozen[$qid])) {
                         throw ValidationException::withMessages([
@@ -146,28 +161,21 @@ class TrainingAssessmentController extends Controller
                 if ($submitted === '') {
                     throw ValidationException::withMessages(['answers.'.$qid => ['Answer every question before submitting the test.']]);
                 }
-                if ($question->question_type !== 'short_answer') {
-                    $choice = $question->canonicalChoice($submitted);
-                    if ($choice === null) {
-                        throw ValidationException::withMessages(['answers.'.$qid => ['Choose one of the available answers for this question.']]);
-                    }
-                    $submitted = $choice;
-                }
                 $effective[$qid] = $submitted;
-                $correctAnswer = $question->question_type === 'short_answer'
-                    ? trim($question->correct_answer)
-                    : $question->canonicalChoice($question->correct_answer);
-                $correct = $question->normalizeAnswer($submitted) === $question->normalizeAnswer($correctAnswer);
-                if ($correct) $earnedPoints += (int) $question->points;
+                $grade = $question->evaluate($submitted);
+                $requiresReview = $requiresReview || $grade['points'] === null;
+                $earnedPoints += $grade['points'] ?? 0;
                 $results[] = [
                     'id' => $question->id,
                     'question' => $question->question,
                     'questionType' => $question->question_type,
                     'answer' => $submitted,
-                    'correctAnswer' => $correctAnswer,
-                    'isCorrect' => $correct,
+                    'correctAnswer' => $grade['answer'],
+                    'isCorrect' => $grade['correct'],
                     'points' => (int) $question->points,
-                    'earnedPoints' => $correct ? (int) $question->points : 0,
+                    'earnedPoints' => $grade['points'],
+                    'requiresReview' => $question->requiresReview(),
+                    'explanation' => $question->aiDetails()['explanation'] ?? null,
                 ];
             }
 
@@ -182,15 +190,18 @@ class TrainingAssessmentController extends Controller
                 'question' => $question->question,
                 'question_type' => $question->question_type,
                 'options' => $question->displayOptions(),
+                'ai_details' => $question->aiDetails(),
                 'correct_answer' => $question->correct_answer,
                 'points' => (int) $question->points,
             ])->values()->all();
             $result = [
-                'score' => $score,
-                'earnedPoints' => $earnedPoints,
+                'status' => $requiresReview ? 'pending_review' : 'completed',
+                'score' => $requiresReview ? null : $score,
+                'earnedPoints' => $requiresReview ? null : $earnedPoints,
+                'objectivePoints' => $earnedPoints,
                 'totalPoints' => $totalPoints,
                 'passPercentage' => (int) $test->pass_percentage,
-                'passed' => $passed,
+                'passed' => $requiresReview ? null : $passed,
                 'testId' => $test->id,
                 'placementType' => $test->placement_type,
                 'submissionId' => $submissionId,
@@ -198,26 +209,28 @@ class TrainingAssessmentController extends Controller
                 'showAnswersAfterSubmit' => $test->showsAnswers(),
                 'questions' => $results,
             ];
-            $attempt = TrainingTestAttempt::create([
+            $attemptData = [
                 'user_id' => $user->id,
                 'training_test_id' => $test->id,
                 'course_id' => $test->course_id,
                 'test_title' => mb_convert_encoding((string) $test->title, 'UTF-8', 'UTF-8'),
                 'attempt_number' => $number,
-                'status' => 'completed',
-                'score' => $storedScore,
-                'points_earned' => $earnedPoints,
+                'status' => $requiresReview ? 'pending_review' : 'completed',
+                'score' => $requiresReview ? null : $storedScore,
+                'points_earned' => $requiresReview ? null : $earnedPoints,
                 'points_total' => $totalPoints,
-                'passed' => $passed,
+                'passed' => $requiresReview ? null : $passed,
                 'question_snapshot' => $snapshot,
                 'answers' => $effective,
                 'result_snapshot' => $result,
-                'started_at' => now(),
+                'started_at' => $active?->started_at ?? now(),
                 'submitted_at' => now(),
-            ]);
+            ];
+            if ($active) { $active->fill($attemptData)->save(); $attempt=$active; }
+            else $attempt=TrainingTestAttempt::create($attemptData);
 
             $course = $test->course;
-            if ($course && $test->placement_type === 'module') {
+            if (!$requiresReview && $course && $test->placement_type === 'module') {
                 $row = TrainingProgress::query()->firstOrCreate(
                     ['user_id' => $user->id, 'course_id' => $course->id, 'scope_key' => 'course'],
                     ['subsection_id' => null, 'seconds_spent' => 0, 'test_passed' => false],
@@ -249,11 +262,12 @@ class TrainingAssessmentController extends Controller
 
     private function resultWithCounters(TrainingTestAttempt $attempt, TrainingTest $test, User $user): array
     {
-        $used = $this->completedAttempts($user, $test)->count();
+        $used = $this->countedAttempts($user, $test)->count();
         return $this->attemptResult($attempt, $test) + $this->completionState($user, $test) + [
             'attemptsUsed' => $used,
             'attemptsRemaining' => $test->attemptLimit() === null ? null : max(0, $test->attemptLimit() - $used),
             'answerLockMode' => $test->locksAnswers() ? 'lock' : 'changeable',
+            'canSubmit' => $attempt->status !== 'pending_review' && ($test->attemptLimit() === null || $used < $test->attemptLimit()),
             'lockedAnswers' => (object) ($test->locksAnswers() ? $this->frozenAnswers($user, $test) : []),
         ];
     }
@@ -271,8 +285,8 @@ class TrainingAssessmentController extends Controller
     /** User-owned historical summaries, including attempts whose tests no longer exist. */
     public function history(Request $request): JsonResponse
     {
-        $query = TrainingTestAttempt::query()->where('user_id', $request->user()->id)->where('status', 'completed');
-        $stats = (clone $query)->selectRaw('COUNT(*) as attempts, SUM(CASE WHEN passed = 1 THEN 1 ELSE 0 END) as passed_count, SUM(CASE WHEN passed = 0 THEN 1 ELSE 0 END) as failed_count')->first();
+        $query = TrainingTestAttempt::query()->where('user_id', $request->user()->id)->whereIn('status', ['completed','pending_review','expired']);
+        $stats = (clone $query)->selectRaw('COUNT(*) as attempts, SUM(CASE WHEN passed = 1 THEN 1 ELSE 0 END) as passed_count, SUM(CASE WHEN passed = 0 THEN 1 ELSE 0 END) as failed_count, SUM(CASE WHEN status = \'pending_review\' THEN 1 ELSE 0 END) as pending_count')->first();
         $page = $query->with('course:id,title')->orderByDesc('submitted_at')->orderByDesc('id')->simplePaginate(30);
         $attempts = collect($page->items())->map(function (TrainingTestAttempt $attempt): array {
             $snapshot = $attempt->result_snapshot;
@@ -282,6 +296,7 @@ class TrainingAssessmentController extends Controller
                 'title' => $attempt->test_title,
                 'courseTitle' => $attempt->course?->title,
                 'attemptNumber' => $attempt->attempt_number,
+                'status' => $attempt->status,
                 'earnedPoints' => $attempt->points_earned,
                 'totalPoints' => $attempt->points_total,
                 'score' => is_numeric($snapshot['score'] ?? null) ? (float) $snapshot['score'] : $attempt->score,
@@ -290,20 +305,20 @@ class TrainingAssessmentController extends Controller
                 'submittedAt' => $attempt->submitted_at?->toIso8601String(),
             ];
         })->values();
-        return $this->json(['attempts' => $attempts, 'total' => (int) $stats->attempts, 'passed' => (int) $stats->passed_count, 'failed' => (int) $stats->failed_count, 'page' => $page->currentPage(), 'hasMore' => $page->hasMorePages()])->header('Cache-Control', 'private, no-store');
+        return $this->json(['attempts' => $attempts, 'total' => (int) $stats->attempts, 'passed' => (int) $stats->passed_count, 'failed' => (int) $stats->failed_count, 'pending' => (int) $stats->pending_count, 'page' => $page->currentPage(), 'hasMore' => $page->hasMorePages()])->header('Cache-Control', 'private, no-store');
     }
 
     public function attemptReview(Request $request, int $attemptId): JsonResponse
     {
         $attempt = TrainingTestAttempt::query()->with('test.questions')->where('user_id', $request->user()->id)
-            ->where('status', 'completed')->findOrFail($attemptId);
+            ->whereIn('status', ['completed','pending_review','expired'])->findOrFail($attemptId);
         $test = $attempt->test;
         // A past score remains visible in history even if the test is deleted
         // or reassigned. Sensitive question review requires current permission.
         if (!$test || !$this->trainingController->canAccessTest($request->user(), $test)) {
             return $this->json(['result' => ['attemptId' => $attempt->id, 'attemptNumber' => $attempt->attempt_number,
                 'score' => $attempt->result_snapshot['score'] ?? $attempt->score, 'earnedPoints' => $attempt->points_earned,
-                'totalPoints' => $attempt->points_total, 'passed' => $attempt->passed, 'questions' => [], 'reviewUnavailable' => true, 'reviewAllowed' => false]])
+                'totalPoints' => $attempt->points_total, 'passed' => $attempt->passed, 'status'=>$attempt->status, 'questions' => [], 'reviewUnavailable' => true, 'reviewAllowed' => false]])
                 ->header('Cache-Control', 'private, no-store');
         }
         return $this->json(['result' => $this->attemptResult($attempt, $test)])->header('Cache-Control', 'private, no-store');
@@ -312,7 +327,49 @@ class TrainingAssessmentController extends Controller
     private function completedAttempts(User $user, TrainingTest $test)
     {
         return TrainingTestAttempt::query()->where('user_id', $user->id)
-            ->where('training_test_id', $test->id)->where('status', 'completed');
+            ->where('training_test_id', $test->id)->whereIn('status', ['completed','pending_review']);
+    }
+
+    private function countedAttempts(User $user, TrainingTest $test)
+    {
+        return TrainingTestAttempt::where('user_id',$user->id)->where('training_test_id',$test->id)->whereIn('status',['completed','pending_review','expired']);
+    }
+
+    private function activeAttempt(User $user,TrainingTest $test): ?TrainingTestAttempt
+    {
+        return TrainingTestAttempt::where('user_id',$user->id)->where('training_test_id',$test->id)->where('status','in_progress')->orderByDesc('id')->first();
+    }
+
+    private function fingerprint(TrainingTest $test): string
+    {
+        return hash('sha256',json_encode([$test->pass_percentage,$test->durationMinutes(),$test->answer_lock_mode,$test->questions->map(fn($q)=>$q->only(['id','question','question_type','options','correct_answer','points']))->values()],JSON_THROW_ON_ERROR|JSON_INVALID_UTF8_SUBSTITUTE));
+    }
+
+    public function startAttempt(Request $request,int $testId): JsonResponse
+    {
+        $user=$request->user();
+        $outcome=DB::transaction(function()use($user,$testId){
+            $user=User::whereKey($user->id)->lockForUpdate()->firstOrFail();
+            $test=TrainingTest::whereKey($testId)->lockForUpdate()->with('questions')->firstOrFail();
+            $this->trainingController->resetAccessCache();$this->requireAccess($user,$test);
+            if(!$test->durationMinutes()||$test->configurationError())return ['error'=>'This test is not ready for timed attempts.'];
+            if($this->completedAttempts($user,$test)->where('status','pending_review')->exists())return ['error'=>'Your saved attempt is awaiting review.'];
+            $active=$this->activeAttempt($user,$test);
+            if($active&&($active->result_snapshot['deadline']??0)>time())return ['test'=>$this->learnerTest($user,$test)];
+            if($active)$active->update(['status'=>'expired','submitted_at'=>now()]);
+            $used=$this->countedAttempts($user,$test)->count();
+            if($test->attemptLimit()!==null&&$used>=$test->attemptLimit())return ['error'=>'No assessment attempts remain.'];
+            $number=(int)TrainingTestAttempt::where('user_id',$user->id)->where('training_test_id',$test->id)->max('attempt_number')+1;
+            if($number>65535)return ['error'=>'Attempt limit reached.'];
+            TrainingTestAttempt::create([
+                'user_id'=>$user->id,'training_test_id'=>$test->id,'course_id'=>$test->course_id,'test_title'=>$test->title,
+                'attempt_number'=>$number,'status'=>'in_progress','question_snapshot'=>$test->questions->map(fn($q)=>$q->only(['id','question','question_type','options','correct_answer','points']))->values()->all(),
+                'result_snapshot'=>['deadline'=>time()+$test->durationMinutes()*60,'fingerprint'=>$this->fingerprint($test)],'started_at'=>now(),
+            ]);
+            return ['test'=>$this->learnerTest($user,$test)];
+        },3);
+        if(isset($outcome['error']))return $this->json(['message'=>$outcome['error']],409);
+        return $this->json($outcome)->header('Cache-Control','private, no-store');
     }
 
     /** First submitted values stay frozen, including old double-encoded attempt JSON. */
@@ -350,15 +407,21 @@ class TrainingAssessmentController extends Controller
 
     private function learnerTest(User $user, TrainingTest $test): array
     {
-        $used = $this->completedAttempts($user, $test)->count();
+        $used = $this->countedAttempts($user, $test)->count();
         $latest = $this->completedAttempts($user, $test)->orderByDesc('attempt_number')->orderByDesc('id')->first();
-        $remaining = $test->attemptLimit() === null ? null : max(0, $test->attemptLimit() - $used);
+        $active = $test->durationMinutes() ? $this->activeAttempt($user,$test) : null;
+        $deadline = $active ? (int)($active->result_snapshot['deadline']??0) : null;
+        $expired = $deadline !== null && $deadline <= time();
+        $remaining = $test->attemptLimit() === null ? null : max(0, $test->attemptLimit() - $used - ($expired?1:0));
         $lastResult = $latest ? $this->attemptResult($latest, $test) + $this->completionState($user, $test) : null;
 
         return $test->learnerData() + [
             'attemptsUsed' => $used,
             'attemptsRemaining' => $remaining,
-            'canSubmit' => $test->configurationError() === null && ($remaining === null || $remaining > 0),
+            'canSubmit' => $test->configurationError() === null && ($remaining === null || $remaining > 0) && $latest?->status !== 'pending_review',
+            'deadlineAt' => $deadline && !$expired ? gmdate('c',$deadline) : null,
+            'timerExpired' => $expired,
+            'serverTime' => now()->toIso8601String(),
             'lockedAnswers' => (object) $this->frozenAnswers($user, $test),
             'lastResult' => $lastResult,
         ];
@@ -372,7 +435,7 @@ class TrainingAssessmentController extends Controller
         $questionSnapshot = is_array($attempt->question_snapshot) ? collect($attempt->question_snapshot)
             ->filter(fn ($item): bool => is_array($item) && is_scalar($item['id'] ?? null))->keyBy('id') : collect();
         $review = [];
-        $reviewAllowed = $test->showsAnswers() && ($snapshot['showAnswersAfterSubmit'] ?? true) !== false;
+        $reviewAllowed = $attempt->status === 'completed' && $test->showsAnswers() && ($snapshot['showAnswersAfterSubmit'] ?? true) !== false;
         foreach ($reviewAllowed ? $questions : [] as $item) {
             if (!is_array($item) || !is_scalar($item['id'] ?? null)) continue;
             $storedQuestion = $questionSnapshot->get($item['id'], []);
@@ -384,6 +447,7 @@ class TrainingAssessmentController extends Controller
                 'isCorrect' => isset($item['isCorrect']) ? (bool) $item['isCorrect'] : null,
                 'points' => (int) ($item['points'] ?? 0),
                 'earnedPoints' => (int) ($item['earnedPoints'] ?? 0),
+                'explanation' => $item['explanation'] ?? null,
             ];
             if ($reviewAllowed) {
                 $correct = $item['correctAnswer'] ?? $storedQuestion['correct_answer'] ?? null;
@@ -397,11 +461,12 @@ class TrainingAssessmentController extends Controller
             'attemptNumber' => (int) $attempt->attempt_number,
             'submissionId' => $snapshot['submissionId'] ?? null,
             'submittedAt' => $attempt->submitted_at?->toIso8601String(),
-            'score' => is_numeric($snapshot['score'] ?? null) ? (float) $snapshot['score'] : (int) $attempt->score,
-            'earnedPoints' => (int) $attempt->points_earned,
+            'status' => $attempt->status,
+            'score' => $attempt->status === 'completed' ? (is_numeric($snapshot['score'] ?? null) ? (float) $snapshot['score'] : (int) $attempt->score) : null,
+            'earnedPoints' => $attempt->status === 'completed' ? (int) $attempt->points_earned : null,
             'totalPoints' => (int) $attempt->points_total,
             'passPercentage' => (int) ($snapshot['passPercentage'] ?? $test->pass_percentage),
-            'passed' => (bool) $attempt->passed,
+            'passed' => $attempt->status === 'completed' ? (bool) $attempt->passed : null,
             'testId' => $test->id,
             'placementType' => $snapshot['placementType'] ?? $test->placement_type,
             'questions' => $review,
