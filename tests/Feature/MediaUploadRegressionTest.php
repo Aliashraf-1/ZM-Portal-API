@@ -125,7 +125,7 @@ class MediaUploadRegressionTest extends TestCase
         $this->assertSame($bytes, Storage::disk('public')->get($resource->file_path));
         $this->assertSame('application/pdf', $resource->mime_type);
         $this->assertSame([], Storage::disk('local')->allFiles());
-        $this->postJson('/api/admin/uploads/complete', $payload)->assertNotFound();
+        $this->postJson('/api/admin/uploads/complete', $payload)->assertOk()->assertJsonPath('resource.id', $resource->id);
         $this->assertDatabaseCount('training_resources', 1);
     }
 
@@ -157,6 +157,85 @@ class MediaUploadRegressionTest extends TestCase
         // Unrelated metadata edits remain valid without having to resend the URL.
         $this->putJson('/api/admin/training-resources/'.$resource->id, ['title' => 'Renamed lesson'])
             ->assertOk()->assertJsonPath('resource.url', 'https://files.example.test/guide.pdf');
+    }
+
+    public function test_direct_receipt_recovers_after_lost_response_and_never_replaces_existing_bytes(): void
+    {
+        Sanctum::actingAs($this->admin);
+        $uploadId = (string) Str::uuid();
+        $bytes = file_get_contents(__DIR__.'/../Fixtures/generation-source.pdf');
+        $existing = $this->module->allResources()->create([
+            'type' => 'pdf', 'source' => 'upload', 'title' => 'Historical document',
+            'file_path' => 'training/legacy.pdf',
+        ]);
+        Storage::disk('public')->put($existing->file_path, $bytes);
+        $before = $existing->fresh()->getRawOriginal();
+        $payload = ['upload_id' => $uploadId, 'type' => 'pdf', 'title' => 'New document', 'required_minutes' => 7];
+        $first = $this->postJson($this->uploadEndpoint(false), $payload + [
+            'file' => UploadedFile::fake()->createWithContent('lesson with spaces.PDF', $bytes),
+        ])->assertCreated()->assertJsonPath('resource.required_minutes', 7);
+        $id = $first->json('resource.id');
+        $receipt = '/api/admin/training-modules/'.$this->module->id.'/uploads/'.$uploadId;
+        $this->getJson($receipt)->assertOk()->assertJsonPath('resource.id', $id);
+        $this->postJson($this->uploadEndpoint(false), $payload + [
+            'file' => UploadedFile::fake()->createWithContent('lesson with spaces.PDF', $bytes),
+        ])->assertOk()->assertJsonPath('resource.id', $id);
+        $this->postJson($this->uploadEndpoint(false), $payload + [
+            'file' => UploadedFile::fake()->createWithContent('lesson with spaces.PDF', $bytes."\n"),
+        ])->assertConflict();
+        $this->assertDatabaseCount('training_resources', 2);
+        $this->assertSame($before, $existing->fresh()->getRawOriginal());
+        $this->assertSame($bytes, Storage::disk('public')->get($existing->file_path));
+        $this->assertSame($bytes, Storage::disk('public')->get(TrainingResource::findOrFail($id)->file_path));
+        $other = User::create(['name' => 'Other', 'email' => 'other-receipt@example.test', 'password' => 'password', 'role' => 'admin']);
+        Sanctum::actingAs($other);
+        $this->getJson($receipt)->assertNotFound();
+    }
+
+    public function test_conflicting_chunk_cannot_overwrite_an_acknowledged_chunk(): void
+    {
+        Sanctum::actingAs($this->admin);
+        $id = (string) Str::uuid();
+        $payload = ['upload_id' => $id, 'chunk_index' => 0, 'total_chunks' => 1];
+        $this->postJson('/api/admin/uploads/chunk', $payload + [
+            'file' => UploadedFile::fake()->createWithContent('part.bin', 'first'),
+        ])->assertOk();
+        $this->postJson('/api/admin/uploads/chunk', $payload + [
+            'file' => UploadedFile::fake()->createWithContent('part.bin', 'first'),
+        ])->assertOk();
+        $this->postJson('/api/admin/uploads/chunk', $payload + [
+            'file' => UploadedFile::fake()->createWithContent('part.bin', 'different'),
+        ])->assertConflict();
+        $this->assertSame('first', Storage::disk('local')->get('training-chunks/'.$this->admin->id.'/'.$id.'/chunks/0.part'));
+    }
+
+    public function test_chunked_database_failure_retains_chunks_and_recovers_without_duplicate_files(): void
+    {
+        Sanctum::actingAs($this->admin);
+        $id = (string) Str::uuid();
+        $bytes = file_get_contents(__DIR__.'/../Fixtures/generation-source.pdf');
+        $this->postJson('/api/admin/uploads/chunk', [
+            'upload_id' => $id, 'chunk_index' => 0, 'total_chunks' => 1,
+            'file' => UploadedFile::fake()->createWithContent('part.bin', $bytes),
+        ])->assertOk();
+        $payload = [
+            'upload_id' => $id, 'total_chunks' => 1, 'module_id' => $this->module->id,
+            'file_name' => 'sample.pdf', 'title' => 'Recovered document', 'type' => 'pdf',
+        ];
+        $fail = true;
+        TrainingResource::creating(function () use (&$fail): void {
+            if ($fail) throw new \RuntimeException('Isolated database failure fixture');
+        });
+        $this->postJson('/api/admin/uploads/complete', $payload)->assertStatus(500);
+        $this->assertDatabaseCount('training_resources', 0);
+        $this->assertSame($bytes, Storage::disk('local')->get('training-chunks/'.$this->admin->id.'/'.$id.'/chunks/0.part'));
+        $this->assertCount(1, Storage::disk('public')->allFiles());
+        $fail = false;
+        $response = $this->postJson('/api/admin/uploads/complete', $payload)->assertCreated();
+        $this->assertDatabaseCount('training_resources', 1);
+        $this->assertCount(1, Storage::disk('public')->allFiles());
+        $this->assertSame($bytes, Storage::disk('public')->get(TrainingResource::findOrFail($response->json('resource.id'))->file_path));
+        $this->assertSame([], Storage::disk('local')->allFiles());
     }
 
     private function uploadEndpoint(bool $legacy): string
