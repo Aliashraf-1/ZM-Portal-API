@@ -7,7 +7,7 @@ use Illuminate\Support\Facades\Http;
 
 class AiAssessmentProvider
 {
-    public function complete(string $system, array $input): array
+    public function complete(string $system, array $input, ?int $outputLimit = null): array
     {
         [$key,$url,$model] = AiAssessmentSettings::provider();
         try {
@@ -20,7 +20,7 @@ class AiAssessmentProvider
                         ['role'=>'user','content'=>json_encode($input, JSON_UNESCAPED_UNICODE|JSON_INVALID_UTF8_SUBSTITUTE|JSON_THROW_ON_ERROR)],
                     ],
                     'temperature'=>0.2,
-                    'max_tokens'=>AiAssessmentSettings::limits()['outputTokens'],
+                    'max_tokens'=>$outputLimit === null ? AiAssessmentSettings::limits()['outputTokens'] : max(32,min(AiAssessmentSettings::limits()['outputTokens'],$outputLimit)),
                     'response_format'=>['type'=>'json_object'],
                 ]);
         } catch (ConnectionException) {
