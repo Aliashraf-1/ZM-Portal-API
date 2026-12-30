@@ -130,7 +130,7 @@ class TrainingController extends Controller
             $testPassed = (bool) ($rows->firstWhere('scope_key', 'course')?->test_passed ?? false);
             $unlocked = $isAdmin ? true : $previousTimeComplete;
             $serialized[] = $this->serializeCourse($course, $user, false, $unlocked, $seconds, $testPassed, $isAdmin, $rows);
-            $previousTimeComplete = $previousTimeComplete && $this->isModuleTimeComplete($course, $seconds);
+            $previousTimeComplete = $previousTimeComplete && $this->moduleRequirementsComplete($user, $course, $rows);
         }
 
         return response()->json(['courses' => $serialized], 200, [], JSON_INVALID_UTF8_SUBSTITUTE);
@@ -188,6 +188,7 @@ class TrainingController extends Controller
             ->filter(fn (TrainingCourse $course): bool => $this->courseAccessible($user, $course))
             ->values();
         $progress = $this->progressRows($user, $courses);
+        $accessible = $this->accessibleSectionIds($user);
         $result = [];
         $totalSeconds = 0;
 
@@ -199,7 +200,7 @@ class TrainingController extends Controller
             $testPassed = (bool) ($courseRow?->test_passed ?? false);
             $sectionTimes = [];
             foreach ($rows->whereNotNull('subsection_id') as $row) {
-                if ($row->subsection) {
+                if ($row->subsection && ($accessible === null || in_array((int) $row->subsection_id, $accessible, true))) {
                     $slug = $row->subsection->slug;
                     $sectionTimes[$slug] = ($sectionTimes[$slug] ?? 0) + (int) $row->seconds_spent;
                 }
@@ -246,7 +247,7 @@ class TrainingController extends Controller
         foreach ($courses as $course) {
             $rows = $rowsByCourse->get($course->id, collect());
             $unlocked = $admin || $previousTimeComplete;
-            $previousTimeComplete = $previousTimeComplete && $this->isModuleTimeComplete($course, (int) $rows->sum('seconds_spent'));
+            $previousTimeComplete = $previousTimeComplete && $this->moduleRequirementsComplete($user, $course, $rows);
             if (!$unlocked) continue;
             $resources = $course->resources;
             foreach ($course->subsections as $section) {
@@ -340,11 +341,12 @@ class TrainingController extends Controller
             ->orderBy('id')
             ->get();
 
-        // Only the admin-set time gates the next module. The module test is a separate
+        // Required learning time and mandatory accessible resources gate the next
+        // module. Preserve the existing policy that the module test is a separate
         // completion step. Courses hidden by role assignments are not prerequisites.
         foreach ($previousCourses as $previous) {
             if ($this->courseAccessible($user, $previous)
-                && !$this->isModuleTimeComplete($previous, $this->courseSeconds($user, $previous))) {
+                && !$this->moduleRequirementsComplete($user, $previous)) {
                 return $this->courseUnlocks[$key] = false;
             }
         }
