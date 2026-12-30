@@ -195,6 +195,7 @@ class TrainingAssessmentController extends Controller
                 'placementType' => $test->placement_type,
                 'submissionId' => $submissionId,
                 'submissionHash' => $submissionId ? $submissionHash : null,
+                'showAnswersAfterSubmit' => $test->showsAnswers(),
                 'questions' => $results,
             ];
             $attempt = TrainingTestAttempt::create([
@@ -292,6 +293,22 @@ class TrainingAssessmentController extends Controller
         return $this->json(['attempts' => $attempts, 'total' => (int) $stats->attempts, 'passed' => (int) $stats->passed_count, 'failed' => (int) $stats->failed_count, 'page' => $page->currentPage(), 'hasMore' => $page->hasMorePages()])->header('Cache-Control', 'private, no-store');
     }
 
+    public function attemptReview(Request $request, int $attemptId): JsonResponse
+    {
+        $attempt = TrainingTestAttempt::query()->with('test.questions')->where('user_id', $request->user()->id)
+            ->where('status', 'completed')->findOrFail($attemptId);
+        $test = $attempt->test;
+        // A past score remains visible in history even if the test is deleted
+        // or reassigned. Sensitive question review requires current permission.
+        if (!$test || !$this->trainingController->canAccessTest($request->user(), $test)) {
+            return $this->json(['result' => ['attemptId' => $attempt->id, 'attemptNumber' => $attempt->attempt_number,
+                'score' => $attempt->result_snapshot['score'] ?? $attempt->score, 'earnedPoints' => $attempt->points_earned,
+                'totalPoints' => $attempt->points_total, 'passed' => $attempt->passed, 'questions' => [], 'reviewUnavailable' => true, 'reviewAllowed' => false]])
+                ->header('Cache-Control', 'private, no-store');
+        }
+        return $this->json(['result' => $this->attemptResult($attempt, $test)])->header('Cache-Control', 'private, no-store');
+    }
+
     private function completedAttempts(User $user, TrainingTest $test)
     {
         return TrainingTestAttempt::query()->where('user_id', $user->id)
@@ -355,7 +372,8 @@ class TrainingAssessmentController extends Controller
         $questionSnapshot = is_array($attempt->question_snapshot) ? collect($attempt->question_snapshot)
             ->filter(fn ($item): bool => is_array($item) && is_scalar($item['id'] ?? null))->keyBy('id') : collect();
         $review = [];
-        foreach ($questions as $item) {
+        $reviewAllowed = $test->showsAnswers() && ($snapshot['showAnswersAfterSubmit'] ?? true) !== false;
+        foreach ($reviewAllowed ? $questions : [] as $item) {
             if (!is_array($item) || !is_scalar($item['id'] ?? null)) continue;
             $storedQuestion = $questionSnapshot->get($item['id'], []);
             $row = [
@@ -367,7 +385,7 @@ class TrainingAssessmentController extends Controller
                 'points' => (int) ($item['points'] ?? 0),
                 'earnedPoints' => (int) ($item['earnedPoints'] ?? 0),
             ];
-            if ($test->showsAnswers()) {
+            if ($reviewAllowed) {
                 $correct = $item['correctAnswer'] ?? $storedQuestion['correct_answer'] ?? null;
                 if (is_scalar($correct)) $row['correctAnswer'] = (string) $correct;
             }
@@ -388,6 +406,7 @@ class TrainingAssessmentController extends Controller
             'placementType' => $snapshot['placementType'] ?? $test->placement_type,
             'questions' => $review,
             'reviewUnavailable' => empty($review),
+            'reviewAllowed' => $reviewAllowed,
         ];
     }
 
