@@ -41,6 +41,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
     Route::get('/training/tests/{testId}', [TrainingAssessmentController::class, 'showById'])->whereNumber('testId');
     Route::get('/training/tests/{testId}/locked-answers', [TrainingAssessmentController::class, 'lockedAnswers'])->whereNumber('testId');
     Route::post('/training/tests/{testId}/submit', [TrainingAssessmentController::class, 'submitById'])->whereNumber('testId');
+    Route::get('/training/history', [TrainingController::class, 'history']);
     Route::get('/training/progress', [ProgressController::class, 'index']);
     Route::post('/training/progress/heartbeat', [ProgressController::class, 'heartbeat'])->middleware('throttle:120,1');
 
@@ -80,12 +81,13 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::get('/training-modules/{moduleId}/resources', [AdminTrainingModuleController::class, 'resources'])->whereNumber('moduleId');
         Route::post('/training-modules/{moduleId}/resources', [AdminTrainingModuleController::class, 'storeResource'])->whereNumber('moduleId');
         Route::post('/training-modules/{moduleId}/resources/reorder', [AdminTrainingModuleController::class, 'reorderResources'])->whereNumber('moduleId');
-        Route::post('/training-modules/{moduleId}/resources/upload', [AdminTrainingModuleController::class, 'uploadResource'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/resources/upload', [AdminTrainingModuleController::class, 'uploadResource'])->middleware(\App\Http\Middleware\UploadDiagnostics::class)->whereNumber('moduleId');
         Route::put('/training-resources/{id}', [AdminTrainingModuleController::class, 'updateResource'])->whereNumber('id');
         Route::delete('/training-resources/{id}', [AdminTrainingModuleController::class, 'destroyResource'])->whereNumber('id');
 
-        Route::post('/uploads/chunk', [AdminTrainingModuleController::class, 'uploadChunk']);
-        Route::post('/uploads/complete', [AdminTrainingModuleController::class, 'completeUpload']);
+        Route::get('/training-modules/{moduleId}/uploads/{uploadId}', [AdminTrainingModuleController::class, 'uploadReceipt'])->middleware(\App\Http\Middleware\UploadDiagnostics::class)->whereNumber('moduleId');
+        Route::post('/uploads/chunk', [AdminTrainingModuleController::class, 'uploadChunk'])->middleware(\App\Http\Middleware\UploadDiagnostics::class);
+        Route::post('/uploads/complete', [AdminTrainingModuleController::class, 'completeUpload'])->middleware(\App\Http\Middleware\UploadDiagnostics::class);
 
         Route::get('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'getTest'])->whereNumber('moduleId');
         Route::post('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'createTest'])->whereNumber('moduleId');
