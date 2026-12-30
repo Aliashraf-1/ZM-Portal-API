@@ -177,4 +177,40 @@ class AiAssessmentEngineRegressionTest extends TestCase
         $this->assertDatabaseCount('training_test_attempts',1);
     }
 
+    public function test_completed_draft_can_be_extended_idempotently_and_regenerated_without_replacing_other_questions(): void
+    {
+        $calls=0;
+        $this->fakeProvider(function($rows)use(&$calls){$calls++;if($calls===3)$rows[0]['question']='Revised verification exercise requiring transaction evidence?';return $rows;});
+        $id=$this->start(['count'=>2,'distribution'=>['multiple_choice'=>2]]);
+        $job=$this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->assertJsonPath('job.status','complete')->json('job');
+        $first=$job['draft']['questions'][0];$second=$job['draft']['questions'][1];
+        $extension=['extension_id'=>(string)Str::uuid(),'count'=>2,'distribution'=>['short_answer'=>2],'points_per_question'=>3];
+        $this->postJson('/api/admin/ai-jobs/'.$id.'/extend',$extension)->assertOk()->assertJsonPath('job.requested',4)->assertJsonPath('job.generated',2);
+        $this->postJson('/api/admin/ai-jobs/'.$id.'/extend',$extension)->assertOk()->assertJsonPath('job.requested',4);
+        $next=$this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->assertJsonPath('job.generated',4)->assertJsonPath('job.status','complete')->json('job');
+        $this->assertEquals($first,$next['draft']['questions'][0]);
+        $this->assertEquals($second,$next['draft']['questions'][1]);
+        $revision=['revision_id'=>(string)Str::uuid(),'question_id'=>$first['id']];
+        $changed=$this->postJson('/api/admin/ai-jobs/'.$id.'/regenerate',$revision)->assertOk()->json('job');
+        $this->assertSame($first['id'],$changed['draft']['questions'][0]['id']);
+        $this->assertNotSame($first['question'],$changed['draft']['questions'][0]['question']);
+        $this->assertEquals($second,$changed['draft']['questions'][1]);
+        $this->assertSame($first['question'],TrainingAiGenerationJob::findOrFail($id)->state['revisions'][$revision['revision_id']]['before']['question']);
+        $this->postJson('/api/admin/ai-jobs/'.$id.'/regenerate',$revision)->assertOk();
+        Http::assertSentCount(3);
+        $this->putJson('/api/admin/training-tests/'.$job['test_id'],['is_published'=>true])->assertOk();
+        $this->postJson('/api/admin/ai-jobs/'.$id.'/regenerate',['revision_id'=>(string)Str::uuid(),'question_id'=>$first['id']])->assertConflict();
+        $this->assertDatabaseCount('training_questions',4);
+    }
+
+    public function test_connection_probe_is_bounded_and_does_not_return_provider_credentials(): void
+    {
+        Http::fake(['https://provider.example/*'=>Http::response(['choices'=>[['finish_reason'=>'stop','message'=>['content'=>'{"ok":true}']]],'usage'=>['prompt_tokens'=>10,'completion_tokens'=>4]])]);
+        $this->getJson('/api/admin/ai-assessments/configuration')->assertOk()->assertJsonPath('configured',true)->assertJsonMissingPath('key');
+        $result=$this->postJson('/api/admin/ai-assessments/probe')->assertOk()->assertJsonPath('connected',true);
+        $this->assertStringNotContainsString('isolated-not-real-key',$result->getContent());
+        Http::assertSent(fn(ProviderRequest $request)=>$request['max_tokens']===64&&$request->hasHeader('Authorization','Bearer isolated-not-real-key'));
+        $this->assertDatabaseCount('training_tests',0);
+    }
+
 }
