@@ -60,24 +60,7 @@ class TrainingTest extends Model
 
         $totalPoints = 0;
         foreach ($this->questions as $question) {
-            $valid = in_array($question->question_type, ['multiple_choice', 'true_false', 'short_answer'], true)
-                && is_string($question->question) && trim($question->question) !== ''
-                && is_string($question->correct_answer) && trim($question->correct_answer) !== ''
-                && $question->points > 0;
-
-            if ($question->question_type === 'multiple_choice') {
-                $options = $question->displayOptions();
-                $normalized = array_map($question->normalizeAnswer(...), $options);
-                $valid = $valid && is_array($question->options)
-                    && count($question->options) === count($options)
-                    && count($options) >= 2 && !in_array('', $normalized, true)
-                    && count(array_unique($normalized)) === count($options)
-                    && $question->canonicalChoice((string) $question->correct_answer) !== null;
-            } elseif ($question->question_type === 'true_false') {
-                $valid = $valid && $question->canonicalChoice((string) $question->correct_answer) !== null;
-            }
-
-            if (!$valid) {
+            if (!$question->answerConfigurationValid()) {
                 return 'Question '.$question->id.' has incomplete or invalid settings. Please contact an administrator.';
             }
             $totalPoints += (int) $question->points;
@@ -88,6 +71,14 @@ class TrainingTest extends Model
             : null;
     }
 
+    public function aiSettings(): array
+    {
+        return ($this->published_snapshot['format']??null)==='zd-ai-test-v1' ? $this->published_snapshot : [];
+    }
+
+    public function sectionId(): ?int { return isset($this->aiSettings()['section_id']) ? (int)$this->aiSettings()['section_id'] : null; }
+    public function durationMinutes(): ?int { return isset($this->aiSettings()['duration_minutes']) ? (int)$this->aiSettings()['duration_minutes'] : null; }
+
     /** A single learner response contract is used by module, resource and final tests. */
     public function learnerData(bool $available = true): array
     {
@@ -96,6 +87,8 @@ class TrainingTest extends Model
             'courseId' => (int) $this->course_id,
             'placementType' => $this->placement_type,
             'resourceId' => $this->resource_id,
+            'sectionId' => $this->sectionId(),
+            'durationMinutes' => $this->durationMinutes(),
             'title' => $this->title,
             'description' => $this->description,
             'passPercentage' => (int) $this->pass_percentage,
