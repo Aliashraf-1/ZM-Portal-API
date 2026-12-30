@@ -84,6 +84,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::put('/training-resources/{id}', [AdminTrainingModuleController::class, 'updateResource'])->whereNumber('id');
         Route::delete('/training-resources/{id}', [AdminTrainingModuleController::class, 'destroyResource'])->whereNumber('id');
 
+        Route::get('/training-modules/{moduleId}/uploads/{uploadId}', [AdminTrainingModuleController::class, 'uploadReceipt'])->whereNumber('moduleId')->whereUuid('uploadId');
         Route::post('/uploads/chunk', [AdminTrainingModuleController::class, 'uploadChunk']);
         Route::post('/uploads/complete', [AdminTrainingModuleController::class, 'completeUpload']);
 

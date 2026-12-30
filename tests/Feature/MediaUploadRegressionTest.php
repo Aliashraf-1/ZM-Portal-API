@@ -125,8 +125,10 @@ class MediaUploadRegressionTest extends TestCase
         $this->assertSame($bytes, Storage::disk('public')->get($resource->file_path));
         $this->assertSame('application/pdf', $resource->mime_type);
         $this->assertSame([], Storage::disk('local')->allFiles());
-        $this->postJson('/api/admin/uploads/complete', $payload)->assertNotFound();
+        $this->postJson('/api/admin/uploads/complete', $payload)->assertOk()->assertJsonPath('resource.id', $resource->id);
+        $this->getJson('/api/admin/training-modules/'.$this->module->id.'/uploads/'.$uploadId)->assertOk()->assertJsonPath('resource.id', $resource->id);
         $this->assertDatabaseCount('training_resources', 1);
+        $this->assertCount(1, Storage::disk('public')->allFiles());
     }
 
     public function test_non_browser_url_schemes_are_rejected_at_creation_and_edit(): void
@@ -157,6 +159,38 @@ class MediaUploadRegressionTest extends TestCase
         // Unrelated metadata edits remain valid without having to resend the URL.
         $this->putJson('/api/admin/training-resources/'.$resource->id, ['title' => 'Renamed lesson'])
             ->assertOk()->assertJsonPath('resource.url', 'https://files.example.test/guide.pdf');
+    }
+
+    public function test_direct_upload_receipt_is_owner_scoped_and_replay_does_not_duplicate(): void
+    {
+        Sanctum::actingAs($this->admin);
+        $id = (string) Str::uuid();
+        $bytes = file_get_contents(__DIR__.'/../Fixtures/generation-source.pdf');
+        $section = $this->module->subsections()->create(['slug' => 'receipt', 'title' => 'Receipt section']);
+        $payload = fn (string $title = 'Receipt PDF') => [
+            'upload_id' => $id, 'type' => 'pdf', 'title' => $title,
+            'section_id' => $section->id, 'required_minutes' => 7,
+            'file' => UploadedFile::fake()->createWithContent('long filename with spaces.pdf', $bytes),
+        ];
+        $receipt = '/api/admin/training-modules/'.$this->module->id.'/uploads/'.$id;
+        $this->getJson($receipt)->assertNotFound();
+        $created = $this->postJson($this->uploadEndpoint(false), $payload())->assertCreated()->assertJsonPath('resource.required_minutes', 7)->assertJsonPath('upload_id', $id);
+        $resourceId = $created->json('resource.id');
+        $this->getJson($receipt)->assertOk()->assertJsonPath('resource.id', $resourceId);
+        $this->postJson($this->uploadEndpoint(false), $payload())->assertOk()->assertJsonPath('resource.id', $resourceId);
+        $this->postJson($this->uploadEndpoint(false), $payload('Different title'))->assertConflict();
+        $this->assertDatabaseCount('training_resources', 1);
+        $this->assertCount(1, Storage::disk('public')->allFiles());
+        $this->assertSame($bytes, Storage::disk('public')->get(TrainingResource::findOrFail($resourceId)->file_path));
+        $other = User::create(['name' => 'Other admin', 'email' => 'receipt-other@example.test', 'password' => 'test-password', 'role' => 'admin']);
+        Sanctum::actingAs($other);
+        $this->getJson($receipt)->assertNotFound();
+        $otherModule = TrainingCourse::create(['slug' => 'receipt-other', 'title' => 'Other module']);
+        Sanctum::actingAs($this->admin);
+        $this->getJson('/api/admin/training-modules/'.$otherModule->id.'/uploads/'.$id)->assertNotFound();
+        $learner = User::create(['name' => 'Receipt learner', 'email' => 'receipt-learner@example.test', 'password' => 'test-password', 'role' => 'user']);
+        Sanctum::actingAs($learner);
+        $this->getJson($receipt)->assertForbidden();
     }
 
     private function uploadEndpoint(bool $legacy): string

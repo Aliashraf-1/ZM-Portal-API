@@ -20,6 +20,7 @@ use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -229,6 +230,7 @@ class AdminTrainingModuleController extends Controller
     {
         $module = TrainingCourse::findOrFail($moduleId);
         $data = $request->validate([
+            'upload_id' => ['sometimes', 'required', 'uuid'],
             'type' => ['required', 'in:video,pdf,image'],
             'title' => ['nullable', 'string', 'max:255'],
             'file' => ['required', 'file', 'max:2097152'],
@@ -237,21 +239,104 @@ class AdminTrainingModuleController extends Controller
             'required_minutes' => ['sometimes', 'nullable', 'integer', 'min:0', 'max:600'],
         ]);
         $section = $this->sectionForModule($module, $data['section_id'] ?? null);
-        $fileData = $media->storeUploaded($data['file'], $module->id, $data['type']);
-        $resource = $module->allResources()->create([
-            'subsection_id' => $section?->id,
-            'type' => $data['type'],
-            'source' => 'upload',
-            'title' => trim((string) ($data['title'] ?? '')) ?: pathinfo($data['file']->getClientOriginalName(), PATHINFO_FILENAME),
-            'url' => null,
-            'file_path' => $fileData['path'],
-            'mime_type' => $fileData['mime_type'],
-            'duration_minutes' => $data['duration_minutes'] ?? null,
-            'required_minutes' => $data['required_minutes'] ?? null,
-            'sort_order' => (int) $this->resourceQuery($module->id, $section?->id)->max('sort_order') + 1,
+        $data['title'] = trim((string) ($data['title'] ?? '')) ?: pathinfo($data['file']->getClientOriginalName(), PATHINFO_FILENAME);
+        $key = isset($data['upload_id']) ? $this->uploadReceiptKey($request, $data['upload_id']) : null;
+        $fingerprint = $key === null ? null : $this->uploadFingerprint($data, $section, [
+            'name' => $data['file']->getClientOriginalName(),
+            'sha256' => hash_file('sha256', $data['file']->getRealPath()),
         ]);
 
-        return response()->json(['resource' => $this->serializeResource($resource)], 201);
+        return $this->persistUpload($module, $section, $data, $key, $fingerprint,
+            fn (): array => $media->storeUploaded($data['file'], $module->id, $data['type']));
+    }
+
+    /**
+     * Admin-only, read-only reconciliation. The UUID is not an authorization credential:
+     * receipts are scoped to the authenticated uploader and the requested module.
+     * A missing receipt does not imply that an in-flight upload has failed.
+     */
+    public function uploadReceipt(Request $request, int $moduleId, string $uploadId): JsonResponse
+    {
+        TrainingCourse::findOrFail($moduleId);
+        $resource = $this->findUploadReceipt($moduleId, $this->uploadReceiptKey($request, $uploadId));
+        if (!$resource) return response()->json(['message' => 'No completed upload receipt is available yet.'], 404);
+        return $this->uploadResponse($resource, 200, $uploadId);
+    }
+
+    private function uploadReceiptKey(Request $request, string $uploadId): string
+    {
+        return hash('sha256', $request->user()->getAuthIdentifier().':'.strtolower($uploadId));
+    }
+
+    private function findUploadReceipt(int $moduleId, string $key): ?TrainingResource
+    {
+        return TrainingResource::query()->where('course_id', $moduleId)
+            ->where('metadata->upload_receipt', $key)->first();
+    }
+
+    private function uploadFingerprint(array $data, ?TrainingSubsection $section, array $file): string
+    {
+        return hash('sha256', json_encode([
+            'section' => $section?->id,
+            'type' => $data['type'],
+            'title' => $data['title'],
+            'duration' => isset($data['duration_minutes']) ? (int) $data['duration_minutes'] : null,
+            'required' => isset($data['required_minutes']) ? (int) $data['required_minutes'] : null,
+            'file' => $file,
+        ], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE));
+    }
+
+    private function uploadResponse(TrainingResource $resource, int $status, ?string $uploadId): JsonResponse
+    {
+        $payload = ['resource' => $this->serializeResource($resource)];
+        if ($uploadId !== null) $payload['upload_id'] = $uploadId;
+        return response()->json($payload, $status, ['Cache-Control' => 'private, no-store'], JSON_INVALID_UTF8_SUBSTITUTE);
+    }
+
+    /**
+     * Persist the resource and receipt in the same database transaction, without a schema
+     * migration. A module row lock serializes finalization/replay on production MySQL.
+     * Do not delete a newly written file on an ambiguous database commit failure: it
+     * might already have a committed record. Report only a sanitized correlation ID.
+     */
+    private function persistUpload(TrainingCourse $module, ?TrainingSubsection $section, array $data, ?string $key, ?string $fingerprint, callable $store): JsonResponse
+    {
+        $stored = false;
+        try {
+            [$resource, $created] = DB::transaction(function () use ($module, $section, $data, $key, $fingerprint, $store, &$stored): array {
+                TrainingCourse::query()->whereKey($module->id)->lockForUpdate()->firstOrFail();
+                if ($key !== null && ($existing = $this->findUploadReceipt($module->id, $key))) {
+                    abort_unless(hash_equals((string) ($existing->metadata['upload_fingerprint'] ?? ''), (string) $fingerprint), 409, 'This upload reference is already associated with another request. Check the saved resource.');
+                    return [$existing, false];
+                }
+                // Recheck section ownership under the transaction before storage.
+                if ($section) $this->sectionForModule($module, $section->id);
+                $fileData = $store();
+                $stored = true;
+                $resource = $module->allResources()->create([
+                    'subsection_id' => $section?->id,
+                    'type' => $data['type'],
+                    'source' => 'upload',
+                    'title' => $data['title'],
+                    'url' => null,
+                    'file_path' => $fileData['path'],
+                    'mime_type' => $fileData['mime_type'],
+                    'duration_minutes' => $data['duration_minutes'] ?? null,
+                    'required_minutes' => $data['required_minutes'] ?? null,
+                    'sort_order' => (int) $this->resourceQuery($module->id, $section?->id)->max('sort_order') + 1,
+                    ...($key !== null ? ['metadata' => ['upload_receipt' => $key, 'upload_fingerprint' => $fingerprint]] : []),
+                ]);
+                return [$resource, true];
+            });
+        } catch (\Throwable $exception) {
+            if ($stored) Log::warning('Training upload persistence could not be confirmed; reconcile storage and resource record.', [
+                'module_id' => $module->id,
+                'upload_id' => $data['upload_id'] ?? null,
+            ]);
+            throw $exception;
+        }
+
+        return $this->uploadResponse($resource, $created ? 201 : 200, $data['upload_id'] ?? null);
     }
 
     public function reorderResources(Request $request, int $moduleId): JsonResponse
@@ -316,6 +401,7 @@ class AdminTrainingModuleController extends Controller
     {
         $data = $request->validate([
             'upload_id' => ['required', 'uuid'],
+            'module_id' => ['sometimes', 'required', 'integer', 'exists:training_courses,id'],
             'chunk_index' => ['required', 'integer', 'min:0', 'max:511'],
             'total_chunks' => ['required', 'integer', 'min:1', 'max:512'],
             'file' => ['required', 'file', 'max:10240'],
@@ -329,11 +415,12 @@ class AdminTrainingModuleController extends Controller
         $metaPath = $base.'/meta.json';
         if ($disk->exists($metaPath)) {
             $meta = json_decode((string) $disk->get($metaPath), true);
-            if (($meta['total_chunks'] ?? null) !== (int) $data['total_chunks']) {
-                return response()->json(['message' => 'The chunk count changed during this upload. Start a new upload.'], 409);
+            if (($meta['total_chunks'] ?? null) !== (int) $data['total_chunks'] || (isset($meta['module_id']) && (int) $meta['module_id'] !== (int) ($data['module_id'] ?? 0))) {
+                return response()->json(['message' => 'The upload session does not match this module or chunk count.'], 409);
             }
         } else {
-            $disk->put($metaPath, json_encode(['total_chunks' => (int) $data['total_chunks']], JSON_THROW_ON_ERROR));
+            $savedMeta = $disk->put($metaPath, json_encode(['total_chunks' => (int) $data['total_chunks'], ...isset($data['module_id']) ? ['module_id' => (int) $data['module_id']] : []], JSON_THROW_ON_ERROR));
+            abort_unless($savedMeta, 500, 'Could not initialize the upload session.');
         }
 
         $chunkPath = $base.'/chunks/'.$data['chunk_index'].'.part';
@@ -358,32 +445,54 @@ class AdminTrainingModuleController extends Controller
         ]);
         $module = TrainingCourse::findOrFail($data['module_id']);
         $section = $this->sectionForModule($module, $data['section_id'] ?? null);
+        $data['title'] = trim((string) ($data['title'] ?? '')) ?: pathinfo($data['file_name'], PATHINFO_FILENAME);
+        $key = $this->uploadReceiptKey($request, $data['upload_id']);
+        $fingerprint = $this->uploadFingerprint($data, $section, [
+            'name' => $data['file_name'], 'chunks' => (int) $data['total_chunks'],
+        ]);
+        $base = 'training-chunks/'.$request->user()->id.'/'.$data['upload_id'];
+        $response = $this->persistUpload($module, $section, $data, $key, $fingerprint,
+            function () use ($request, $data, $module, $media): array {
+                return $this->assembleUpload($request, $data, $module, $media);
+            });
+        // Only remove this uploader's temporary chunks after the record is confirmed.
+        // Cleanup failure must not turn a successful database commit into a false failure.
+        try {
+            Storage::disk('local')->deleteDirectory($base);
+        } catch (\Throwable) {
+            Log::warning('Training upload committed; temporary chunk cleanup failed.', ['upload_id' => $data['upload_id'], 'module_id' => $module->id]);
+        }
+        return $response;
+    }
+
+    private function assembleUpload(Request $request, array $data, TrainingCourse $module, TrainingMediaStorage $media): array
+    {
         $disk = Storage::disk('local');
         $base = 'training-chunks/'.$request->user()->id.'/'.$data['upload_id'];
         $metaPath = $base.'/meta.json';
-        if (!$disk->exists($metaPath)) return response()->json(['message' => 'This upload session was not found.'], 404);
+        abort_unless($disk->exists($metaPath), 404, 'This upload session was not found.');
         $meta = json_decode((string) $disk->get($metaPath), true);
-        if (($meta['total_chunks'] ?? null) !== (int) $data['total_chunks']) {
-            return response()->json(['message' => 'The chunk count does not match this upload session.'], 422);
+        if (($meta['total_chunks'] ?? null) !== (int) $data['total_chunks'] || (isset($meta['module_id']) && (int) $meta['module_id'] !== (int) $module->id)) {
+            abort(422, 'The module or chunk count does not match this upload session.');
         }
 
         $parts = [];
         $totalBytes = 0;
         for ($i = 0; $i < (int) $data['total_chunks']; $i++) {
             $part = $base.'/chunks/'.$i.'.part';
-            if (!$disk->exists($part)) return response()->json(['message' => 'Upload is incomplete; one or more chunks are missing.'], 422);
+            abort_unless($disk->exists($part), 422, 'Upload is incomplete; one or more chunks are missing.');
             $parts[] = $part;
             $totalBytes += (int) $disk->size($part);
         }
         if ($totalBytes < 1 || $totalBytes > 2147483648) {
-            return response()->json(['message' => 'The file must be larger than zero and no larger than 2048 MB.'], 422);
+            abort(422, 'The file must be larger than zero and no larger than 2048 MB.');
         }
 
         $assembledRelative = $base.'/assembled.tmp';
         $disk->makeDirectory($base);
         $assembledPath = $disk->path($assembledRelative);
         $output = fopen($assembledPath, 'wb');
-        if ($output === false) return response()->json(['message' => 'Could not prepare the assembled upload.'], 500);
+        abort_if($output === false, 500, 'Could not prepare the assembled upload.');
         try {
             foreach ($parts as $part) {
                 $input = $disk->readStream($part);
@@ -401,26 +510,7 @@ class AdminTrainingModuleController extends Controller
         }
         fclose($output);
 
-        try {
-            $fileData = $media->storeAssembled($assembledPath, $data['file_name'], $module->id, $data['type']);
-        } finally {
-            $disk->deleteDirectory($base);
-        }
-
-        $resource = $module->allResources()->create([
-            'subsection_id' => $section?->id,
-            'type' => $data['type'],
-            'source' => 'upload',
-            'title' => trim((string) ($data['title'] ?? '')) ?: pathinfo($data['file_name'], PATHINFO_FILENAME),
-            'url' => null,
-            'file_path' => $fileData['path'],
-            'mime_type' => $fileData['mime_type'],
-            'duration_minutes' => $data['duration_minutes'] ?? null,
-            'required_minutes' => $data['required_minutes'] ?? null,
-            'sort_order' => (int) $this->resourceQuery($module->id, $section?->id)->max('sort_order') + 1,
-        ]);
-
-        return response()->json(['resource' => $this->serializeResource($resource)], 201);
+        return $media->storeAssembled($assembledPath, $data['file_name'], $module->id, $data['type']);
     }
 
     public function getTest(int $moduleId): JsonResponse

@@ -520,7 +520,7 @@ class TrainingController extends Controller
             'isUnlocked' => $unlocked,
             'sortOrder' => (int) $resource->sort_order,
             'mimeType' => $resource->mime_type,
-            'metadata' => $unlocked ? $resource->metadata : null,
+            'metadata' => $unlocked ? ($resource->metadata === null ? null : \Illuminate\Support\Arr::except($resource->metadata, ['upload_receipt', 'upload_fingerprint'])) : null,
             'tests' => $placedTests,
         ];
     }
