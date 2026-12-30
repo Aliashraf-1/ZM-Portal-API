@@ -1,0 +1,141 @@
+<?php
+namespace Tests\Feature;
+
+use App\Models\TrainingAiGenerationJob;
+use App\Models\TrainingCourse;
+use App\Models\TrainingTestAttempt;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request as ProviderRequest;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use Laravel\Sanctum\Sanctum;
+use Tests\TestCase;
+
+class AiAssessmentEngineRegressionTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private User $admin;
+    private TrainingCourse $module;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        config(['services.openai.key'=>'isolated-not-real-key','services.openai.url'=>'https://provider.example/v1',
+            'services.openai.model'=>'test-model','services.openai.batch_size'=>5,'services.openai.daily_calls'=>100]);
+        $this->admin=User::create(['name'=>'AI administrator','email'=>'engine-admin@example.test','password'=>'test-only','role'=>'admin']);
+        $this->module=TrainingCourse::create(['slug'=>'ai-engine','title'=>'AI engine fixture','estimated_minutes'=>0,'is_active'=>true]);
+        Sanctum::actingAs($this->admin);
+        Http::preventStrayRequests();
+        Storage::fake('public');
+    }
+
+    private function payload(array $overrides=[]): array
+    {
+        return array_replace([
+            'request_id'=>(string)Str::uuid(),'title'=>'Mixed assessment draft','placement_type'=>'module',
+            'source_resource_ids'=>[],'custom_material'=>'Verify ownership before making a payment. Record site visits and keep transaction evidence. Explain the risks of incomplete verification. Use written records to support all buyer communications.',
+            'count'=>25,'distribution'=>['multiple_choice'=>10,'multiple_select'=>5,'fill_blank'=>5,'long_answer'=>5],
+            'difficulty'=>'mixed','language'=>'English','style'=>'mixed','points_per_question'=>2,'pass_percentage'=>70,'partial_credit'=>true,
+        ],$overrides);
+    }
+
+    private function start(array $overrides=[]): string
+    {
+        return $this->postJson('/api/admin/training-modules/'.$this->module->id.'/ai-jobs',$this->payload($overrides))->assertCreated()->json('job.id');
+    }
+    private function fakeProvider(?callable $alter=null): void
+    {
+        Http::fake(['https://provider.example/v1/chat/completions'=>function(ProviderRequest $request)use($alter){
+            $input=json_decode($request['messages'][1]['content'],true,64,JSON_THROW_ON_ERROR);
+            $rows=[];
+            foreach($input['slots'] as $slot){
+                $type=$slot['type'];$number=$slot['slot'];
+                $options=match($type){'multiple_choice','multiple_select'=>['Ownership','Records','Weather','Furniture'],'true_false'=>['True','False'],default=>[]};
+                $answers=match($type){'multiple_choice'=>['Ownership'],'multiple_select'=>['Ownership','Records'],'true_false'=>['True'],'short_answer','fill_blank'=>['Ownership','Land title'],default=>['Verify ownership and retain transaction evidence.']};
+                $rows[]=['slot'=>$number,'question'=>'Verification exercise '.$number.'?','question_type'=>$type,'options'=>$options,'correct_answers'=>$answers,
+                    'difficulty'=>'medium','explanation'=>'Verify ownership before payment.','rubric'=>'Award marks for ownership verification and supporting evidence.',
+                    'source_id'=>$input['sources'][0]['id'],'source_quote'=>'Verify ownership before making a payment.'];
+            }
+            if($alter)$rows=$alter($rows,$input);
+            return Http::response(['choices'=>[['finish_reason'=>'stop','message'=>['content'=>json_encode(['questions'=>$rows],JSON_THROW_ON_ERROR)]]],
+                'usage'=>['prompt_tokens'=>100,'completion_tokens'=>50]]);
+        }]);
+    }
+    public function test_large_mixed_draft_preserves_existing_data_and_publishes_only_when_complete(): void
+    {
+        $existing=$this->module->trainingTests()->create(['title'=>'Existing published test','placement_type'=>'module','is_published'=>true]);
+        $old=$existing->questions()->create(['question'=>'Old question?','question_type'=>'short_answer','correct_answer'=>'Old answer','points'=>1]);
+        $before=$old->fresh()->getRawOriginal();
+        $this->fakeProvider();
+        $payload=$this->payload(['total_marks'=>57]);
+        $route='/api/admin/training-modules/'.$this->module->id.'/ai-jobs';
+        $id=$this->postJson($route,$payload)->assertCreated()->json('job.id');
+        $this->postJson($route,$payload)->assertOk()->assertJsonPath('job.id',$id);
+        Http::assertNothingSent();
+        $first=$this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->assertJsonPath('job.generated',5)->assertJsonPath('job.draft.is_published',false);
+        $testId=$first->json('job.test_id');
+        $this->putJson('/api/admin/training-tests/'.$testId,['is_published'=>true])->assertUnprocessable();
+        for($batch=2;$batch<=5;$batch++)$result=$this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->assertJsonPath('job.generated',$batch*5);
+        $result->assertJsonPath('job.status','complete')->assertJsonPath('job.calls',5)->assertJsonPath('job.input_tokens',500);
+        $this->assertSame(57,array_sum(array_column($result->json('job.draft.questions'),'points')));
+        $this->assertSame(['multiple_choice'=>10,'multiple_select'=>5,'fill_blank'=>5,'long_answer'=>5],array_replace(['multiple_choice'=>0,'multiple_select'=>0,'fill_blank'=>0,'long_answer'=>0],array_count_values(array_column($result->json('job.draft.questions'),'question_type'))));
+        $this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->assertJsonPath('job.generated',25);
+        Http::assertSentCount(5);
+        $this->putJson('/api/admin/training-tests/'.$testId,['is_published'=>true])->assertOk()->assertJsonPath('test.is_published',true);
+        $this->assertSame($before,$old->fresh()->getRawOriginal());
+        $this->assertDatabaseCount('training_tests',2);
+        $learner=User::create(['name'=>'Learner','email'=>'engine-learner@example.test','password'=>'test-only','role'=>'user']);
+        Sanctum::actingAs($learner);
+        $response=$this->getJson('/api/training/tests/'.$testId)->assertOk()->assertJsonCount(25,'test.questions');
+        $response->assertJsonMissingPath('test.questions.0.correct_answer')->assertJsonMissingPath('test.questions.0.ai_details');
+        $this->getJson('/api/admin/ai-jobs/'.$id)->assertForbidden();
+    }
+    public function test_invalid_items_and_provider_failure_preserve_validated_batches(): void
+    {
+        $this->fakeProvider(function($rows){$rows[1]['source_quote']='This invented claim is not present anywhere.';return $rows;});
+        $id=$this->start(['count'=>5,'distribution'=>['multiple_choice'=>5]]);
+        $this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->assertJsonPath('job.generated',4);
+        Http::fake(['https://provider.example/*'=>Http::response(['error'=>['message'=>'PRIVATE ERROR']],429)]);
+        $this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertStatus(429)->assertJsonPath('job.generated',4)->assertJsonPath('job.status','paused')->assertJsonPath('job.error_code','ai_rate_limit');
+        $this->fakeProvider();
+        $this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->assertJsonPath('job.generated',5)->assertJsonPath('job.status','complete');
+        $this->assertDatabaseCount('training_tests',1);
+        $this->assertDatabaseCount('training_questions',5);
+    }
+    public function test_missing_key_and_invalid_distribution_do_not_create_drafts(): void
+    {
+        $route='/api/admin/training-modules/'.$this->module->id.'/ai-jobs';
+        config(['services.openai.key'=>'']);
+        $this->postJson($route,$this->payload())->assertStatus(503)->assertJsonPath('code','ai_not_configured');
+        config(['services.openai.key'=>'isolated-not-real-key']);
+        $this->postJson($route,$this->payload(['distribution'=>['multiple_choice'=>20]]))->assertUnprocessable();
+        Http::assertNothingSent();
+        $this->assertDatabaseCount('training_tests',0);
+        $this->assertDatabaseCount('training_ai_generation_jobs',0);
+    }
+    public function test_manual_review_holds_result_and_partial_marks_then_finalizes_exact_grade(): void
+    {
+        $this->fakeProvider();
+        $id=$this->start(['count'=>3,'distribution'=>['multiple_select'=>1,'fill_blank'=>1,'long_answer'=>1],'points_per_question'=>4,'pass_percentage'=>75]);
+        $job=$this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->assertJsonPath('job.status','complete')->json('job');
+        $testId=$job['test_id'];$questions=collect($job['draft']['questions'])->keyBy('question_type');
+        $this->putJson('/api/admin/training-tests/'.$testId,['is_published'=>true])->assertOk();
+        $learner=User::create(['name'=>'Reviewer fixture','email'=>'review-fixture@example.test','password'=>'test-only','role'=>'user']);
+        Sanctum::actingAs($learner);
+        $answer=['answers'=>[$questions['multiple_select']['id']=>json_encode(['Ownership']),$questions['fill_blank']['id']=>'Land title',$questions['long_answer']['id']=>'Check ownership and keep evidence.'],'submission_id'=>(string)Str::uuid()];
+        $result=$this->postJson('/api/training/tests/'.$testId.'/submit',$answer)->assertOk()->assertJsonPath('result.status','pending_review')->assertJsonPath('result.passed',null)->assertJsonPath('result.score',null)->assertJsonCount(0,'result.questions')->json('result');
+        $this->postJson('/api/training/tests/'.$testId.'/submit',$answer)->assertOk()->assertJsonPath('result.attemptId',$result['attemptId']);
+        $this->getJson('/api/training/assessment-history')->assertOk()->assertJsonPath('pending',1);
+        $this->postJson('/api/admin/assessment-reviews/'.$result['attemptId'].'/finalize',['marks'=>[$questions['long_answer']['id']=>3]])->assertForbidden();
+        Sanctum::actingAs($this->admin);
+        $this->getJson('/api/admin/training-tests/'.$testId.'/pending-reviews')->assertOk()->assertJsonPath('attempts.0.objective_points',6);
+        $this->postJson('/api/admin/assessment-reviews/'.$result['attemptId'].'/finalize',['marks'=>[$questions['long_answer']['id']=>5]])->assertUnprocessable();
+        $this->postJson('/api/admin/assessment-reviews/'.$result['attemptId'].'/finalize',['marks'=>[$questions['long_answer']['id']=>3]])->assertOk()->assertJsonPath('result.earned_points',9)->assertJsonPath('result.passed',true);
+        $this->assertDatabaseCount('training_test_attempts',1);
+        Sanctum::actingAs($learner);
+        $this->getJson('/api/training/assessment-history')->assertOk()->assertJsonPath('passed',1)->assertJsonPath('pending',0)->assertJsonPath('attempts.0.earnedPoints',9);
+    }
+}
