@@ -415,7 +415,7 @@ class TrainingAssessmentController extends Controller
         $remaining = $test->attemptLimit() === null ? null : max(0, $test->attemptLimit() - $used - ($expired?1:0));
         $lastResult = $latest ? $this->attemptResult($latest, $test) + $this->completionState($user, $test) : null;
 
-        return $test->learnerData() + [
+        return $test->learnerData(true, $active !== null && !$expired) + [
             'attemptsUsed' => $used,
             'attemptsRemaining' => $remaining,
             'canSubmit' => $test->configurationError() === null && ($remaining === null || $remaining > 0) && $latest?->status !== 'pending_review',
@@ -448,6 +448,7 @@ class TrainingAssessmentController extends Controller
                 'points' => (int) ($item['points'] ?? 0),
                 'earnedPoints' => (int) ($item['earnedPoints'] ?? 0),
                 'explanation' => $item['explanation'] ?? null,
+                'reviewFeedback' => $item['reviewFeedback'] ?? null,
             ];
             if ($reviewAllowed) {
                 $correct = $item['correctAnswer'] ?? $storedQuestion['correct_answer'] ?? null;
