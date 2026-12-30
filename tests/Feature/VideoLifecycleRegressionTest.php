@@ -59,4 +59,29 @@ class VideoLifecycleRegressionTest extends TestCase
         $token->accessToken->delete();
         $this->get($url)->assertUnauthorized();
     }
+
+    public function test_missing_video_table_can_be_prepared_idempotently_without_altering_existing_data(): void
+    {
+        $user = User::create(['name' => 'Existing learner', 'email' => 'schema-fixture@example.test', 'password' => 'test-only', 'role' => 'user']);
+        $course = TrainingCourse::create(['slug' => 'schema-fixture', 'title' => 'Existing course', 'estimated_minutes' => 0, 'is_active' => true, 'sort_order' => 1]);
+        $video = $course->allResources()->create(['type' => 'video', 'source' => 'url', 'title' => 'Existing video', 'url' => 'https://example.test/video.mp4', 'required_minutes' => 1]);
+        TrainingProgress::create(['user_id' => $user->id, 'course_id' => $course->id, 'scope_key' => 'resource:'.$video->id, 'resource_id' => $video->id, 'seconds_spent' => 19]);
+        $before = \Illuminate\Support\Facades\DB::table('training_progress')->get()->toJson();
+        $beforeMigrations = \Illuminate\Support\Facades\DB::table('migrations')->get()->toJson();
+        \Illuminate\Support\Facades\Schema::drop('training_video_progress');
+        $this->getJson('/api/health')->assertStatus(503);
+        $this->assertFalse(\Illuminate\Support\Facades\Schema::hasTable('training_video_progress'));
+        $this->postJson('/api/training/resources/'.$video->id.'/position', ['position_ms' => 4000])->assertUnauthorized();
+        $this->assertFalse(\Illuminate\Support\Facades\Schema::hasTable('training_video_progress'));
+        $this->withToken($user->createToken('schema-fixture')->plainTextToken)
+            ->postJson('/api/training/resources/'.$video->id.'/position', ['position_ms' => 4000])->assertOk();
+        $this->assertSame(4000, TrainingVideoProgress::firstOrFail()->position_ms);
+        $this->artisan('portal:prepare-video-progress')->assertSuccessful();
+        app(\App\Services\VideoProgressSchema::class)->ensure();
+        $this->assertSame(4000, TrainingVideoProgress::firstOrFail()->position_ms);
+        $this->assertSame($before, \Illuminate\Support\Facades\DB::table('training_progress')->get()->toJson());
+        $this->assertSame($beforeMigrations, \Illuminate\Support\Facades\DB::table('migrations')->get()->toJson());
+        $this->getJson('/api/health')->assertOk();
+    }
+
 }
