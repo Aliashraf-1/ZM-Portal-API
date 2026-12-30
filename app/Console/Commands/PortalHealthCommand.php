@@ -19,6 +19,7 @@ class PortalHealthCommand extends Command
         }
         foreach ($report['missing_schema'] as $item) $this->warn('Missing schema: '.$item);
         $this->line('AI provider: '.($report['ai_configured'] ? 'configured (no request sent)' : 'not configured'));
+        $this->line('AI job storage: '.($report['ai_storage_ready'] ? 'ready' : 'not prepared (optional; run portal:prepare-ai-assessments)'));
         if (!$report['checks']['schema']) {
             $this->warn('Inspect migration status and take a backup before planning any schema repair. This command changes nothing.');
         }

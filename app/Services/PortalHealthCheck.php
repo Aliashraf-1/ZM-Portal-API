@@ -7,7 +7,7 @@ use Illuminate\Support\Facades\Schema;
 
 class PortalHealthCheck
 {
-    public const RELEASE = '2026-12-30-learning-lifecycle';
+    public const RELEASE = '2026-12-30-ai-assessment-engine';
 
     /** Read-only readiness checks. No migrations, seeding, repairs, or remote AI calls. */
     public function inspect(): array
@@ -55,12 +55,15 @@ class PortalHealthCheck
             // Connection exceptions can include credentials/SQL; never return them.
         }
 
+        $aiStorageReady = false;
+        try { $aiStorageReady = Schema::hasTable(AiAssessmentSchema::TABLE) && Schema::hasColumns(AiAssessmentSchema::TABLE, ['id','user_id','course_id','test_id','status','settings','sources','plan','state','created_at','updated_at']); } catch (\Throwable) { /* Read-only optional capability check. */ }
         return [
             'ready' => !in_array(false, $checks, true),
             'release' => self::RELEASE,
             'checks' => $checks,
             'missing_schema' => $missing,
             'ai_configured' => (bool) config('services.openai.key'),
+            'ai_storage_ready' => $aiStorageReady,
         ];
     }
 }

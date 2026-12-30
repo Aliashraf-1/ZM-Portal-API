@@ -19,7 +19,7 @@ class TrainingGenerationSource
      * @param list<array{resource_id:int,text:string}> $videoTranscripts
      * @return list<array{resource_id:int,type:string,title:string,text:string}>
      */
-    public function collect(TrainingCourse $module, array $resourceIds, array $videoTranscripts = []): array
+    public function collect(TrainingCourse $module, array $resourceIds, array $videoTranscripts = [], ?int $characterLimit = null, bool $useSavedTranscripts = false): array
     {
         $resources = $module->allResources()->whereIn('id', $resourceIds)->get()->keyBy('id');
         if ($resourceIds === [] || $resources->count() !== count($resourceIds)) {
@@ -38,7 +38,7 @@ class TrainingGenerationSource
 
         $sources = [];
         $totalCharacters = 0;
-        $maxCharacters = max(1000, min(120000, (int) config('services.openai.max_source_characters', 60000)));
+        $maxCharacters = $characterLimit ?? max(1000, min(120000, (int) config('services.openai.max_source_characters', 60000)));
 
         // Retain the administrator's order. Never append module text, titles, or old questions.
         foreach ($resourceIds as $resourceId) {
@@ -49,9 +49,9 @@ class TrainingGenerationSource
             }
 
             if ($resource->type === 'pdf') {
-                $text = $this->pdfText($resource);
+                $text = $this->pdfText($resource, $useSavedTranscripts);
             } else {
-                $text = $transcripts[$resourceId] ?? '';
+                $text = $transcripts[$resourceId] ?? ($useSavedTranscripts ? $this->captionText((string) $resource->transcript_text) : '');
                 if ($text === '') {
                     $this->invalid('video_transcripts', 'Add the actual transcript or captions for “'.$resource->title.'”. A video URL or title does not contain the lesson content.');
                 }
@@ -81,7 +81,7 @@ class TrainingGenerationSource
         return $sources;
     }
 
-    private function pdfText(TrainingResource $resource): string
+    private function pdfText(TrainingResource $resource, bool $allowOcr = false): string
     {
         $path = (string) $resource->file_path;
         // file_path is read from the owned DB record, never supplied by this request.
@@ -127,6 +127,10 @@ class TrainingGenerationSource
         try {
             return $this->pdfExtractor->extractOrFail($bytes);
         } catch (\RuntimeException $exception) {
+            if ($allowOcr && config('services.openai.ocr_enabled',false) && str_contains($exception->getMessage(), 'Scanned/image-only PDFs need OCR')) {
+                try { return app(AiPdfOcr::class)->extract($bytes); }
+                catch (\RuntimeException $ocrError) { $this->invalid('source_resource_ids', $ocrError->getMessage()); }
+            }
             $this->invalid('source_resource_ids', '“'.$resource->title.'”: '.$exception->getMessage());
         }
     }

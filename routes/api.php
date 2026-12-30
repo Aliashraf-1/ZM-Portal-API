@@ -47,6 +47,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
     Route::get('/training/assessment-history/{attemptId}', [TrainingAssessmentController::class, 'attemptReview'])->whereNumber('attemptId');
     Route::get('/training/tests/{testId}/submissions/{submissionId}', [TrainingAssessmentController::class, 'submissionReceipt'])->whereNumber('testId');
     Route::get('/training/tests/{testId}/locked-answers', [TrainingAssessmentController::class, 'lockedAnswers'])->whereNumber('testId');
+    Route::post('/training/tests/{testId}/start', [TrainingAssessmentController::class, 'startAttempt'])->whereNumber('testId');
     Route::post('/training/tests/{testId}/submit', [TrainingAssessmentController::class, 'submitById'])->whereNumber('testId');
     Route::get('/training/history', [TrainingController::class, 'history']);
     Route::get('/training/progress', [ProgressController::class, 'index']);
@@ -97,6 +98,18 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::post('/uploads/chunk', [AdminTrainingModuleController::class, 'uploadChunk'])->middleware(\App\Http\Middleware\UploadDiagnostics::class);
         Route::post('/uploads/complete', [AdminTrainingModuleController::class, 'completeUpload'])->middleware(\App\Http\Middleware\UploadDiagnostics::class);
 
+        Route::get('/training-tests/{testId}/pending-reviews', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'index'])->whereNumber('testId');
+        Route::post('/assessment-reviews/{attemptId}/suggest', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'suggest'])->whereNumber('attemptId')->middleware('throttle:10,1');
+        Route::post('/assessment-reviews/{attemptId}/finalize', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'finalize'])->whereNumber('attemptId');
+        Route::post('/ai-assessments/probe', [\App\Http\Controllers\Api\AiAssessmentController::class, 'probe'])->middleware('throttle:3,1');
+        Route::get('/ai-assessments/configuration', [\App\Http\Controllers\Api\AiAssessmentController::class, 'configuration']);
+        Route::get('/training-modules/{moduleId}/ai-jobs', [\App\Http\Controllers\Api\AiAssessmentController::class, 'index'])->whereNumber('moduleId');
+        Route::post('/training-modules/{moduleId}/ai-jobs', [\App\Http\Controllers\Api\AiAssessmentController::class, 'start'])->whereNumber('moduleId')->middleware('throttle:10,1');
+        Route::get('/ai-jobs/{id}', [\App\Http\Controllers\Api\AiAssessmentController::class, 'show']);
+        Route::post('/ai-jobs/{id}/step', [\App\Http\Controllers\Api\AiAssessmentController::class, 'step'])->middleware('throttle:30,1');
+        Route::post('/ai-jobs/{id}/extend', [\App\Http\Controllers\Api\AiAssessmentController::class, 'extend'])->middleware('throttle:10,1');
+        Route::post('/ai-jobs/{id}/regenerate', [\App\Http\Controllers\Api\AiAssessmentController::class, 'regenerate'])->middleware('throttle:10,1');
+        Route::post('/ai-jobs/{id}/cancel', [\App\Http\Controllers\Api\AiAssessmentController::class, 'cancel']);
         Route::get('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'getTest'])->whereNumber('moduleId');
         Route::post('/training-modules/{moduleId}/test', [AdminTrainingModuleController::class, 'createTest'])->whereNumber('moduleId');
         Route::post('/training-modules/{moduleId}/test/generate', [AdminTrainingModuleController::class, 'generateTest'])->whereNumber('moduleId');
