@@ -59,7 +59,7 @@ class AiAssessmentEngineRegressionTest extends TestCase
                     'difficulty'=>'medium','explanation'=>'Verify ownership before payment.','rubric'=>'Award marks for ownership verification and supporting evidence.',
                     'source_id'=>$input['sources'][0]['id'],'source_quote'=>'Verify ownership before making a payment.'];
             }
-            if($alter)$rows=$alter($rows,$input);
+            if($alter){$rows=$alter($rows,$input);if($rows===false)return Http::response(['error'=>['message'=>'PRIVATE ERROR']],429);}
             return Http::response(['choices'=>[['finish_reason'=>'stop','message'=>['content'=>json_encode(['questions'=>$rows],JSON_THROW_ON_ERROR)]]],
                 'usage'=>['prompt_tokens'=>100,'completion_tokens'=>50]]);
         }]);
@@ -95,12 +95,16 @@ class AiAssessmentEngineRegressionTest extends TestCase
     }
     public function test_invalid_items_and_provider_failure_preserve_validated_batches(): void
     {
-        $this->fakeProvider(function($rows){$rows[1]['source_quote']='This invented claim is not present anywhere.';return $rows;});
+        $call=0;
+        $this->fakeProvider(function($rows)use(&$call){
+            $call++;
+            if($call===1)$rows[1]['source_quote']='This invented claim is not present anywhere.';
+            if($call===2)return false;
+            return $rows;
+        });
         $id=$this->start(['count'=>5,'distribution'=>['multiple_choice'=>5]]);
         $this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->assertJsonPath('job.generated',4);
-        Http::fake(['https://provider.example/*'=>Http::response(['error'=>['message'=>'PRIVATE ERROR']],429)]);
         $this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertStatus(429)->assertJsonPath('job.generated',4)->assertJsonPath('job.status','paused')->assertJsonPath('job.error_code','ai_rate_limit');
-        $this->fakeProvider();
         $this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->assertJsonPath('job.generated',5)->assertJsonPath('job.status','complete');
         $this->assertDatabaseCount('training_tests',1);
         $this->assertDatabaseCount('training_questions',5);
@@ -138,4 +142,37 @@ class AiAssessmentEngineRegressionTest extends TestCase
         Sanctum::actingAs($learner);
         $this->getJson('/api/training/assessment-history')->assertOk()->assertJsonPath('passed',1)->assertJsonPath('pending',0)->assertJsonPath('attempts.0.earnedPoints',9);
     }
+    public function test_two_hundred_questions_are_generated_in_bounded_batches_with_exact_marks(): void
+    {
+        config(['services.openai.batch_size'=>10]);
+        $this->fakeProvider();
+        $id=$this->start(['count'=>200,'distribution'=>['multiple_choice'=>200],'total_marks'=>601]);
+        for($batch=1;$batch<=20;$batch++){
+            $result=$this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->assertJsonPath('job.generated',$batch*10);
+        }
+        $result->assertJsonPath('job.status','complete')->assertJsonCount(200,'job.draft.questions');
+        $this->assertSame(601,array_sum(array_column($result->json('job.draft.questions'),'points')));
+        $this->assertDatabaseCount('training_questions',200);
+        Http::assertSentCount(20);
+    }
+
+    public function test_timed_attempt_has_one_server_deadline_and_cannot_submit_before_start(): void
+    {
+        $this->fakeProvider();
+        $id=$this->start(['count'=>1,'distribution'=>['true_false'=>1],'duration_minutes'=>5]);
+        $job=$this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->json('job');
+        $testId=$job['test_id'];$questionId=$job['draft']['questions'][0]['id'];
+        $this->putJson('/api/admin/training-tests/'.$testId,['is_published'=>true])->assertOk();
+        $learner=User::create(['name'=>'Timed learner','email'=>'timed-engine@example.test','password'=>'test-only','role'=>'user']);
+        Sanctum::actingAs($learner);
+        $endpoint='/api/training/tests/'.$testId;
+        $payload=['answers'=>[$questionId=>'True'],'submission_id'=>(string)Str::uuid()];
+        $this->postJson($endpoint.'/submit',$payload)->assertUnprocessable();
+        $deadline=$this->postJson($endpoint.'/start')->assertOk()->json('test.deadlineAt');
+        $this->assertNotEmpty($deadline);
+        $this->postJson($endpoint.'/start')->assertOk()->assertJsonPath('test.deadlineAt',$deadline);
+        $this->postJson($endpoint.'/submit',$payload)->assertOk()->assertJsonPath('result.status','completed')->assertJsonPath('result.passed',true);
+        $this->assertDatabaseCount('training_test_attempts',1);
+    }
+
 }
