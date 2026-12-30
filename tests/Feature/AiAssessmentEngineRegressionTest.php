@@ -167,6 +167,8 @@ class AiAssessmentEngineRegressionTest extends TestCase
         Sanctum::actingAs($learner);
         $endpoint='/api/training/tests/'.$testId;
         $payload=['answers'=>[$questionId=>'True'],'submission_id'=>(string)Str::uuid()];
+        $this->getJson($endpoint)->assertOk()->assertJsonPath('test.requiresStart',true)->assertJsonCount(0,'test.questions');
+        $this->getJson('/api/training/courses/'.$this->module->slug)->assertOk()->assertJsonPath('course.test.requiresStart',true)->assertJsonCount(0,'course.test.questions');
         $this->postJson($endpoint.'/submit',$payload)->assertUnprocessable();
         $deadline=$this->postJson($endpoint.'/start')->assertOk()->json('test.deadlineAt');
         $this->assertNotEmpty($deadline);
