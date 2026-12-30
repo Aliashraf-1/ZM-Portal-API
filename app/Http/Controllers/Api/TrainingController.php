@@ -9,6 +9,8 @@ use App\Models\TrainingProgress;
 use App\Models\TrainingResource;
 use App\Models\TrainingSubsection;
 use App\Models\TrainingTest;
+use App\Models\TrainingVideoProgress;
+use Illuminate\Support\Facades\Schema;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Http\JsonResponse;
@@ -237,6 +239,8 @@ class TrainingController extends Controller
         $sectionNames = [];
         $resourceNames = [];
         $documents = [];
+        $videos = [];
+        $videoStates = Schema::hasTable('training_video_progress') ? TrainingVideoProgress::where('user_id', $user->id)->get()->keyBy('resource_id') : collect();
         $previousTimeComplete = true;
 
         foreach ($courses as $course) {
@@ -253,14 +257,14 @@ class TrainingController extends Controller
             $byResource = $rows->whereNotNull('resource_id')->groupBy('resource_id');
             foreach ($resources as $resource) {
                 $resourceNames[$resource->id] = $resource->title;
-                if ($resource->type !== 'pdf') continue;
+                if (!in_array($resource->type, ['pdf', 'video'], true)) continue;
                 $resourceRows = $byResource->get($resource->id, collect());
                 $seconds = (int) $resourceRows->sum('seconds_spent');
                 $required = max(0, (int) $resource->required_minutes * 60);
                 $complete = $required > 0 && $seconds >= $required;
                 $recordedCompletion = $complete ? $resourceRows->pluck('completed_at')->filter()->sort()->first() : null;
                 $lastActivity = $resourceRows->pluck('last_activity_at')->filter()->sortDesc()->first();
-                $documents[] = [
+                $item = [
                     'id' => $resource->id,
                     'title' => $resource->title,
                     'courseSlug' => $course->slug,
@@ -271,7 +275,14 @@ class TrainingController extends Controller
                     'status' => $required === 0 ? 'reference' : ($complete ? 'completed' : ($seconds > 0 ? 'in_progress' : 'pending')),
                     'recordedCompletionAt' => $recordedCompletion?->toIso8601String(),
                     'lastActivityAt' => $lastActivity?->toIso8601String(),
+                    'type' => $resource->type,
+                    'isUnlocked' => $this->isResourceUnlocked($user, $resource, null, $rows),
                 ];
+                if ($resource->type === 'video') {
+                    $state = $videoStates->get($resource->id);
+                    $item['positionMs'] = $state?->position_ms;
+                    $videos[] = $item;
+                } else $documents[] = $item;
             }
         }
 
@@ -289,6 +300,7 @@ class TrainingController extends Controller
 
         return response()->json([
             'documents' => $documents,
+            'videos' => $videos,
             'activity' => collect($recent->items())->map(fn (TrainingActivityEvent $event): array => [
                 'id' => $event->id,
                 'courseTitle' => $courseNames[$event->course_id] ?? null,
@@ -610,7 +622,10 @@ class TrainingController extends Controller
     private function serializeResource(TrainingResource $resource, User $user, Collection $progressRows, Collection $tests): array
     {
         $unlocked = $this->isResourceUnlocked($user, $resource, null, $progressRows);
-        $url = $resource->contentUrl();
+        $ticket = $resource->type === 'video' && (bool) $resource->file_path;
+        $url = $ticket && ($resource->storage_disk ?: 'public') !== 'public' ? null : $resource->contentUrl();
+        $videoState = $unlocked && $resource->type === 'video' && Schema::hasTable('training_video_progress')
+            ? TrainingVideoProgress::where('user_id', $user->id)->where('resource_id', $resource->id)->first() : null;
         $requiredMinutes = (int) ($resource->required_minutes ?? 0);
         $seconds = (int) $progressRows->where('resource_id', $resource->id)->sum('seconds_spent');
         $completed = $requiredMinutes <= 0 || $seconds >= $requiredMinutes * 60;
@@ -628,8 +643,10 @@ class TrainingController extends Controller
             'source' => $resource->source ?: ($resource->file_path ? 'upload' : 'url'),
             'title' => $resource->title,
             'url' => $unlocked ? $url : null,
-            'publicUrl' => $unlocked ? ($resource->file_path ? $resource->public_url : $resource->url) : null,
-            'file_path' => $unlocked ? $resource->file_path : null,
+            'publicUrl' => $unlocked && !$ticket ? ($resource->file_path ? $resource->public_url : $resource->url) : null,
+            'playbackTicketRequired' => $unlocked && $ticket,
+            'videoPositionMs' => $videoState?->position_ms,
+            'file_path' => $unlocked && !$ticket ? $resource->file_path : null,
             'durationMinutes' => $resource->duration_minutes,
             'requiredMinutes' => $requiredMinutes,
             'progressSeconds' => $seconds,
