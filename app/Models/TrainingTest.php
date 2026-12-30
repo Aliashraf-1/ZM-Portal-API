@@ -80,7 +80,7 @@ class TrainingTest extends Model
     public function durationMinutes(): ?int { return isset($this->aiSettings()['duration_minutes']) ? (int)$this->aiSettings()['duration_minutes'] : null; }
 
     /** A single learner response contract is used by module, resource and final tests. */
-    public function learnerData(bool $available = true): array
+    public function learnerData(bool $available = true, bool $timedStarted = false): array
     {
         return [
             'id' => $this->id,
@@ -89,6 +89,7 @@ class TrainingTest extends Model
             'resourceId' => $this->resource_id,
             'sectionId' => $this->sectionId(),
             'durationMinutes' => $this->durationMinutes(),
+            'requiresStart' => $available && $this->durationMinutes() && !$timedStarted ? true : false,
             'title' => $this->title,
             'description' => $this->description,
             'passPercentage' => (int) $this->pass_percentage,
@@ -97,7 +98,7 @@ class TrainingTest extends Model
             'showAnswersAfterSubmit' => $this->showsAnswers(),
             'isAvailable' => $available,
             'configurationError' => $available ? $this->configurationError() : null,
-            'questions' => $available ? $this->questions->map(fn (TrainingQuestion $question): array => [
+            'questions' => $available && (!$this->durationMinutes() || $timedStarted) ? $this->questions->map(fn (TrainingQuestion $question): array => [
                 'id' => $question->id,
                 'question' => $question->question,
                 'questionType' => $question->question_type,
