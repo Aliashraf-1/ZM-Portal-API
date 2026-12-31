@@ -110,6 +110,10 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::post('/uploads/chunk', [AdminTrainingModuleController::class, 'uploadChunk'])->middleware(\App\Http\Middleware\UploadDiagnostics::class);
         Route::post('/uploads/complete', [AdminTrainingModuleController::class, 'completeUpload'])->middleware(\App\Http\Middleware\UploadDiagnostics::class);
 
+        Route::get('/training-tests/{testId}/translations/{language}', [\App\Http\Controllers\Api\AssessmentTranslationController::class,'show'])->whereNumber('testId')->whereIn('language',['en','ur']);
+        Route::post('/training-tests/{testId}/translations/{language}/step', [\App\Http\Controllers\Api\AssessmentTranslationController::class,'step'])->whereNumber('testId')->whereIn('language',['en','ur'])->middleware('throttle:30,1');
+        Route::put('/training-tests/{testId}/translations/{language}', [\App\Http\Controllers\Api\AssessmentTranslationController::class,'save'])->whereNumber('testId')->whereIn('language',['en','ur']);
+        Route::post('/training-tests/{testId}/translations/{language}/approve', [\App\Http\Controllers\Api\AssessmentTranslationController::class,'approve'])->whereNumber('testId')->whereIn('language',['en','ur']);
         Route::get('/training-tests/{testId}/results', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'results'])->whereNumber('testId');
         Route::get('/training-tests/{testId}/pending-reviews', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'index'])->whereNumber('testId');
         Route::post('/assessment-reviews/{attemptId}/suggest', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'suggest'])->whereNumber('attemptId')->middleware('throttle:10,1');

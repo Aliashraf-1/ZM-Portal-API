@@ -126,6 +126,7 @@ class TrainingAssessmentController extends Controller
                 if (!$active || ($active->result_snapshot['deadline']??0) <= time()) throw ValidationException::withMessages(['answers'=>['Start a timed attempt before submitting, and submit before its deadline.']]);
                 if (($active->result_snapshot['fingerprint']??'') !== $this->fingerprint($test)) throw ValidationException::withMessages(['answers'=>['The published test changed during this timed attempt. Contact your administrator.']]);
             }
+            $approvedAliases=app(\App\Services\AssessmentTranslationService::class)->aliases($test);
             $number = $active ? $active->attempt_number : (int) TrainingTestAttempt::query()->where('user_id', $user->id)
                 ->where('training_test_id', $test->id)->max('attempt_number') + 1;
             if ($number > 65535) {
@@ -166,7 +167,7 @@ class TrainingAssessmentController extends Controller
                     throw ValidationException::withMessages(['answers.'.$qid => ['Answer every question before submitting the test.']]);
                 }
                 $effective[$qid] = $submitted;
-                $grade = $question->evaluate($submitted);
+                $grade = $question->evaluate($submitted,$approvedAliases[$question->id]??[]);
                 $requiresReview = $requiresReview || $grade['points'] === null;
                 $earnedPoints += $grade['points'] ?? 0;
                 $results[] = [
