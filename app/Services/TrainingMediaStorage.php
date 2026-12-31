@@ -33,7 +33,13 @@ class TrainingMediaStorage
     /** @return array{path:string,mime_type:string} */
     public function storeUploaded(UploadedFile $file, int $moduleId, string $type, ?string $receiptStem = null): array
     {
-        return $this->storeAssembled($file->getRealPath(), $file->getClientOriginalName(), $moduleId, $type, $receiptStem);
+        $path = $file->getRealPath();
+        // PHP has already received a complete multipart file on disk. A real
+        // video temp file is unique to this request and can be published by an
+        // atomic non-overwriting link on compatible local filesystems, without
+        // reading the whole video into memory or copying it again.
+        $canLink = $type === 'video' && is_string($path) && is_uploaded_file($path);
+        return $this->storeAssembled($path, $file->getClientOriginalName(), $moduleId, $type, $receiptStem, $canLink);
     }
 
     /** @return array{path:string,mime_type:string} */
@@ -54,9 +60,9 @@ class TrainingMediaStorage
             return ['path' => $path, 'mime_type' => $details['mime_type']];
         }
 
-        // A completed, validated assembly is immutable under the upload lock.
-        // On the same local filesystem, an atomic hard link publishes the exact
-        // bytes without copying the entire file a second time. link() never
+        // A completed, validated assembly or unique PHP-upload temp file is
+        // immutable during publication. On the same local filesystem, an atomic
+        // hard link publishes the exact bytes without another full copy. link() never
         // overwrites an existing destination; hosts that disallow it use the
         // original streamed, size-verified staging path below.
         if ($derivedAssembly && function_exists('link') && config('filesystems.disks.public.driver') === 'local') {

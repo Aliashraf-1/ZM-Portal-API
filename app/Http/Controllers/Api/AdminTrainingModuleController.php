@@ -304,6 +304,11 @@ class AdminTrainingModuleController extends Controller
         ]);
         $section = $this->sectionForModule($module, $data['section_id'] ?? null);
         $file = $data['file'];
+        // The direct video policy is independent of the older document and
+        // legacy chunk endpoints; never assemble a new direct video.
+        if ($data['type'] === 'video' && ((int) $file->getSize() > 1073741824 || (int) ($data['file_size'] ?? 0) > 1073741824)) {
+            throw ValidationException::withMessages(['file' => ['Choose a video no larger than 1 GiB (1024 MiB).']]);
+        }
         if (isset($data['file_size']) && (int) $data['file_size'] !== (int) $file->getSize()) {
             throw ValidationException::withMessages(['file' => ['The received file size differs from the original file. The video was not saved.']]);
         }

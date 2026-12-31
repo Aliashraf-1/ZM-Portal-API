@@ -13,7 +13,7 @@ return [
     ]))),
     'allowed_origins_patterns' => [],
     'allowed_headers' => ['*'],
-    'exposed_headers' => [],
+    'exposed_headers' => ['X-Request-ID', 'Retry-After'],
     'max_age' => 600,
     'supports_credentials' => false,
 ];
