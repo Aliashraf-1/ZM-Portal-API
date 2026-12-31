@@ -35,6 +35,11 @@ Route::get('/training/media/{resourceId}/{tokenId}', [TrainingResourceAccessCont
     ->whereNumber('resourceId')->whereNumber('tokenId')->middleware('signed:relative')->name('training.video.stream');
 
 Route::middleware('auth:sanctum')->group(function (): void {
+    Route::get('/notifications', [\App\Http\Controllers\Api\PortalNotificationController::class,'index'])->middleware('throttle:60,1');
+    Route::post('/notifications/read-all', [\App\Http\Controllers\Api\PortalNotificationController::class,'readAll']);
+    Route::post('/notifications/{id}/read', [\App\Http\Controllers\Api\PortalNotificationController::class,'read'])->whereNumber('id');
+    Route::get('/notifications/preferences', [\App\Http\Controllers\Api\PortalNotificationController::class,'preferences']);
+    Route::put('/notifications/preferences', [\App\Http\Controllers\Api\PortalNotificationController::class,'savePreference']);
     Route::get('/training/resources/{resourceId}/playback', [TrainingResourceAccessController::class, 'playback'])->whereNumber('resourceId');
     Route::get('/training/resources/{resourceId}/content', [TrainingResourceAccessController::class, 'content'])
         ->whereNumber('resourceId')->name('training.resources.content');
@@ -59,6 +64,12 @@ Route::middleware('auth:sanctum')->group(function (): void {
     Route::post('/applications/{application}/quiz/submit', [ApplicationController::class, 'submitTest']);
 
     Route::prefix('admin')->middleware('admin')->group(function (): void {
+        Route::get('/users/{userId}/activity', [\App\Http\Controllers\Api\PortalNotificationController::class,'activity'])->whereNumber('userId');
+        Route::get('/users/{userId}/notification-mute', [\App\Http\Controllers\Api\PortalNotificationController::class,'muteState'])->whereNumber('userId');
+        Route::put('/users/{userId}/notification-mute', [\App\Http\Controllers\Api\PortalNotificationController::class,'mute'])->whereNumber('userId');
+        Route::post('/notifications/preview', [\App\Http\Controllers\Api\PortalNotificationController::class,'preview'])->middleware('throttle:20,1');
+        Route::post('/notifications/send', [\App\Http\Controllers\Api\PortalNotificationController::class,'send'])->middleware('throttle:10,1');
+        Route::get('/notifications/sent', [\App\Http\Controllers\Api\PortalNotificationController::class,'sent']);
         Route::get('/dashboard', [AdminController::class, 'dashboard']);
         Route::get('/users', [AdminController::class, 'users']);
         Route::get('/users/{userId}', [AdminController::class, 'userDetail'])->whereNumber('userId');

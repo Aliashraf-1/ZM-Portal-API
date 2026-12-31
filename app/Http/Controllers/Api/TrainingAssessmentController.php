@@ -91,7 +91,11 @@ class TrainingAssessmentController extends Controller
         $submissionId = $submissionId ? strtolower($submissionId) : null;
         ksort($answers, SORT_STRING);
         $submissionHash = hash('sha256', json_encode($answers, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE));
-        $result = DB::transaction(function () use ($user, $test, $answers, $submissionId, $submissionHash): array {
+        $newSubmission = false;
+        $newModuleCompletion = false;
+        $result = DB::transaction(function () use ($user, $test, $answers, $submissionId, $submissionHash, &$newSubmission, &$newModuleCompletion): array {
+            $newSubmission = false;
+            $newModuleCompletion = false;
             $user = User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
             $test = TrainingTest::query()->whereKey($test->id)->lockForUpdate()
                 ->with(['questions', 'course'])->firstOrFail();
@@ -228,6 +232,7 @@ class TrainingAssessmentController extends Controller
             ];
             if ($active) { $active->fill($attemptData)->save(); $attempt=$active; }
             else $attempt=TrainingTestAttempt::create($attemptData);
+            $newSubmission = true;
 
             $course = $test->course;
             if (!$requiresReview && $course && $test->placement_type === 'module') {
@@ -239,6 +244,7 @@ class TrainingAssessmentController extends Controller
                 // A later unsuccessful attempt never revokes an already-earned completion.
                 if ($passed) $row->test_passed = true;
                 if ($this->trainingController->isCourseCompleted($course, $this->trainingController->courseSeconds($user, $course), (bool) $row->test_passed, $user)) {
+                    $newModuleCompletion = !$row->completed_at;
                     $row->completed_at = $row->completed_at ?: now();
                 }
                 $row->save();
@@ -247,6 +253,13 @@ class TrainingAssessmentController extends Controller
             return $this->resultWithCounters($attempt, $test, $user);
         }, 3);
 
+        if ($newSubmission) {
+            $notifications=app(\App\Services\PortalNotificationService::class);
+            $notifications->submission($user,(int)$result['attemptId'],(string)$test->title,$result);
+            if ($newModuleCompletion && $test->course) {
+                $notifications->record($user,'module_completed','module-completed:'.$user->id.':'.$test->course_id,'Module completed',$user->name.' completed '.$test->course->title.'.','/history');
+            }
+        }
         return $this->json(['result' => $result]);
     }
 

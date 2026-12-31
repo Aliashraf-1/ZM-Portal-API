@@ -115,8 +115,11 @@ class ProgressController extends Controller
             : ($section ? 'section:'.$section->slug : 'course');
         $creditedSeconds = 0;
         $now = now();
+        $newResourceCompletion = false;
+        $newModuleCompletion = false;
+        $newScope = false;
 
-        DB::transaction(function () use ($user, $course, $section, $resource, $scopeKey, $data, &$now, &$creditedSeconds): void {
+        DB::transaction(function () use ($user, $course, $section, $resource, $scopeKey, $data, &$now, &$creditedSeconds, &$newResourceCompletion, &$newModuleCompletion, &$newScope): void {
             // Serialize credits for one learner across tabs, resources, and modules.
             // A second overlapping request cannot credit the same elapsed interval.
             User::query()->whereKey($user->id)->lockForUpdate()->firstOrFail();
@@ -144,6 +147,7 @@ class ProgressController extends Controller
                 ['user_id' => $user->id, 'course_id' => $course->id, 'scope_key' => $scopeKey],
                 ['subsection_id' => $section?->id, 'resource_id' => $resource?->id, 'seconds_spent' => 0],
             );
+            $newScope = $row->wasRecentlyCreated;
             if ($creditedSeconds > 0) $row->increment('seconds_spent', $creditedSeconds);
             $activity = ['last_activity_at' => $now];
             // Older PDF heartbeats stored the resource without its section. Associate
@@ -159,6 +163,7 @@ class ProgressController extends Controller
                 $resourceSeconds = (int) $row->seconds_spent;
                 $required = (int) ($resource->required_minutes ?? 0);
                 if ($required > 0 && $resourceSeconds >= $required * 60) {
+                    $newResourceCompletion = !$row->completed_at;
                     $row->forceFill(['completed_at' => $row->completed_at ?: $now])->save();
                 }
             }
@@ -183,6 +188,7 @@ class ProgressController extends Controller
                 ['subsection_id' => null, 'resource_id' => null, 'seconds_spent' => 0],
             );
             $isCompleted = $this->trainingController->isCourseCompleted($course, $courseSeconds, (bool) $courseRow->test_passed, $user);
+            $newModuleCompletion = $isCompleted && !$courseRow->completed_at;
             $courseRow->forceFill([
                 'completed_at' => $isCompleted ? ($courseRow->completed_at ?: $now) : $courseRow->completed_at,
                 'last_activity_at' => $now,
@@ -219,6 +225,23 @@ class ProgressController extends Controller
             ->where('user_id', $user->id)->where('course_id', $course->id)->where('scope_key', 'course')->value('test_passed');
         $courseCompleted = $this->trainingController->isCourseCompleted($course, $courseSeconds, $testPassed, $user);
         PortalApplication::where('user_id', $user->id)->update(['total_training_seconds' => $totalSeconds]);
+
+        // Only persisted progress and completion transitions create events.
+        $notifications=app(\App\Services\PortalNotificationService::class);
+        if ($newScope && $resource) {
+            $notifications->record($user,'resource_started','resource-started:'.$user->id.':'.$resource->id,'Learning resource started',$user->name.' opened '.$resource->title.'.');
+        } elseif ($newScope && !$section) {
+            $notifications->record($user,'training_started','training-started:'.$user->id.':'.$course->id,'Training started',$user->name.' started '.$course->title.'.');
+        }
+        if ($newResourceCompletion && $resource) {
+            $notifications->record($user,'resource_completed','resource-completed:'.$user->id.':'.$resource->id,'Learning resource completed',$user->name.' completed '.$resource->title.'.','/history');
+        }
+        if ($section && $sectionCompleted && ($newResourceCompletion || $newScope || !$resource)) {
+            $notifications->record($user,'section_completed','section-completed:'.$user->id.':'.$section->id,'Section learning requirements met',$user->name.' completed the learning requirements for '.$section->title.'.','/history');
+        }
+        if ($newModuleCompletion && $courseCompleted) {
+            $notifications->record($user,'module_completed','module-completed:'.$user->id.':'.$course->id,'Module completed',$user->name.' completed '.$course->title.'.','/history');
+        }
 
         return response()->json([
             'courseSlug' => $course->slug,
