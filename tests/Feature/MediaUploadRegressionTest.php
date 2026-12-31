@@ -288,7 +288,9 @@ class MediaUploadRegressionTest extends TestCase
             'file_size'=>strlen($bytes)+1,'file'=>UploadedFile::fake()->createWithContent('video.mp4',$bytes),
         ])->assertUnprocessable()->assertJsonValidationErrors('file');
         $this->assertDatabaseCount('training_resources', 1);
-        foreach ([substr($bytes,0,12),substr($bytes,12)] as $index=>$part) {
+        // Concurrent requests may arrive in reverse order. Assembly must still
+        // reconstruct by index and must never mutate the historical video.
+        foreach ([1=>substr($bytes,12),0=>substr($bytes,0,12)] as $index=>$part) {
             $this->postJson('/api/admin/uploads/chunk', [
                 'upload_id'=>$id,'chunk_index'=>$index,'total_chunks'=>2,'chunk_bytes'=>strlen($part),
                 'file'=>UploadedFile::fake()->createWithContent('part.bin',$part),
@@ -308,6 +310,7 @@ class MediaUploadRegressionTest extends TestCase
         $this->assertSame($before,$existing->fresh()->getRawOriginal());
         $this->assertSame($bytes.'old',Storage::disk('public')->get($existing->file_path));
         $this->assertDatabaseCount('training_resources', 2);
+        $this->assertSame([], Storage::disk('local')->allFiles());
     }
 
     private function uploadEndpoint(bool $legacy): string
