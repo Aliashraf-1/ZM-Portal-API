@@ -313,6 +313,44 @@ class MediaUploadRegressionTest extends TestCase
         $this->assertSame([], Storage::disk('local')->allFiles());
     }
 
+    public function test_direct_video_limit_and_receipt_need_no_chunks(): void
+    {
+        Sanctum::actingAs($this->admin);
+        $id = (string) Str::uuid();
+        $payload = ['upload_id'=>$id,'type'=>'video','title'=>'Direct video','duration_minutes'=>2];
+        // Fake reported size tests the policy without allocating a gigabyte.
+        $this->postJson($this->uploadEndpoint(false), $payload + [
+            'file'=>UploadedFile::fake()->create('large.mp4', 1048577, 'video/mp4'),
+        ])->assertUnprocessable()->assertJsonValidationErrors('file');
+        $this->assertDatabaseCount('training_resources', 0);
+        $this->assertSame([], Storage::disk('public')->allFiles());
+
+        $bytes = hex2bin('00000018667479706d703432000000006d70343269736f6d');
+        $response = $this->postJson($this->uploadEndpoint(false), $payload + [
+            'file_size'=>strlen($bytes),
+            'file'=>UploadedFile::fake()->createWithContent('video.mp4',$bytes),
+        ])->assertCreated();
+        $resource=TrainingResource::findOrFail($response->json('resource.id'));
+        $this->assertSame($bytes, Storage::disk('public')->get($resource->file_path));
+        $this->assertSame([], Storage::disk('local')->allFiles());
+        $this->getJson('/api/admin/training-modules/'.$this->module->id.'/uploads/'.$id)
+            ->assertOk()->assertJsonPath('resource.id',$resource->id);
+        $this->postJson($this->uploadEndpoint(false), $payload + [
+            'file_size'=>strlen($bytes),
+            'file'=>UploadedFile::fake()->createWithContent('video.mp4',$bytes),
+        ])->assertOk()->assertJsonPath('resource.id',$resource->id);
+        $this->assertDatabaseCount('training_resources', 1);
+    }
+
+    public function test_production_origin_can_preflight_direct_upload(): void
+    {
+        $this->call('OPTIONS', $this->uploadEndpoint(false), [], [], [], [
+            'HTTP_ORIGIN'=>'https://zameendost.online',
+            'HTTP_ACCESS_CONTROL_REQUEST_METHOD'=>'POST',
+            'HTTP_ACCESS_CONTROL_REQUEST_HEADERS'=>'authorization,x-request-id',
+        ])->assertSuccessful()->assertHeader('Access-Control-Allow-Origin','https://zameendost.online');
+    }
+
     private function uploadEndpoint(bool $legacy): string
     {
         return $legacy
