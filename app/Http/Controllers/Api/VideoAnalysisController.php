@@ -68,7 +68,7 @@ class VideoAnalysisController extends Controller
             }
             $query->update(['status'=>'running','lease'=>$lease,'lease_until'=>now()->addSeconds(240),'calls'=>$row->calls+$cost,'message'=>null,'updated_at'=>now()]);
             $reserved=true;
-            return $query->first();
+            return $this->query($resource,$media)->first();
         });
         if(!$reserved)return response()->json(['job'=>$this->result($row)]);
         try{

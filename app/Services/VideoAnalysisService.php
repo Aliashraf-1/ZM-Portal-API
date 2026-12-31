@@ -70,7 +70,7 @@ class VideoAnalysisService
 
     public function inspect(TrainingResource $resource,string $path): array
     {
-        $raw=$this->execute('ffprobe',['-v','error','-protocol_whitelist','file,pipe','-show_entries','format=duration:stream=index,codec_type,codec_name:stream_tags=language','-of','json',$path]);
+        $raw=$this->execute('ffprobe',['-v','error','-protocol_whitelist','file,pipe','-format_whitelist','mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg','-show_entries','format=duration:stream=index,codec_type,codec_name:stream_tags=language','-of','json',$path]);
         $info=json_decode($raw,true);$duration=(int)ceil((float)($info['format']['duration']??0));
         $max=max(1,min(240,(int)config('services.video_analysis.max_minutes',120)))*60;
         if($duration<1||$duration>$max)throw new AiGenerationException('Video duration is unavailable or exceeds the configured analysis limit.',422,'video_duration');
@@ -78,7 +78,7 @@ class VideoAnalysisService
         if(!collect($streams)->contains(fn($s)=>($s['codec_type']??'')==='video'))throw new AiGenerationException('No video track was found.',422,'video_decode');
         foreach($streams as $s){
             if(($s['codec_type']??'')!=='subtitle'||!in_array($s['codec_name']??'',['mov_text','subrip','webvtt','ass','ssa','text'],true))continue;
-            $captions=$this->captions($this->execute('ffmpeg',['-nostdin','-v','error','-protocol_whitelist','file,pipe','-i',$path,'-map','0:'.(int)$s['index'],'-f','webvtt','pipe:1']));
+            $captions=$this->captions($this->execute('ffmpeg',['-nostdin','-v','error','-protocol_whitelist','file,pipe','-format_whitelist','mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg','-i',$path,'-map','0:'.(int)$s['index'],'-f','webvtt','pipe:1']));
             if(mb_strlen($captions)>=60)return ['duration_seconds'=>$duration,'offset_seconds'=>$duration,'transcript'=>$captions,'language'=>mb_substr((string)($s['tags']['language']??'unknown'),0,100),'method'=>'embedded_captions','stage'=>'analyze'];
         }
         $saved=trim((string)$resource->transcript_text);
@@ -116,7 +116,7 @@ class VideoAnalysisService
         if(!$temp)throw new AiGenerationException('Temporary audio storage is unavailable.',503,'video_extract');
         chmod($temp,0600);
         try{
-            $this->execute('ffmpeg',['-nostdin','-v','error','-protocol_whitelist','file,pipe','-ss',(string)$offset,'-i',$path,'-t',(string)$seconds,'-vn','-ac','1','-ar','16000','-b:a','48k','-f','mp3','-y',$temp],40);
+            $this->execute('ffmpeg',['-nostdin','-v','error','-protocol_whitelist','file,pipe','-format_whitelist','mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg','-ss',(string)$offset,'-i',$path,'-t',(string)$seconds,'-vn','-ac','1','-ar','16000','-b:a','48k','-f','mp3','-y',$temp],40);
             clearstatcache(true,$temp);
             if(filesize($temp)<1||filesize($temp)>2000000)throw new AiGenerationException('Extracted audio is empty or too large for a bounded transcription call.',422,'video_extract');
             $http=Http::acceptJson()->withoutRedirecting()->connectTimeout(5)->timeout(80);
@@ -141,7 +141,7 @@ class VideoAnalysisService
                 if(config('services.video_analysis.visual',false)){
                     foreach([0.25,0.75] as $fraction){
                         $at=$offset+(int)floor($seconds*$fraction);
-                        $jpeg=$this->execute('ffmpeg',['-nostdin','-v','error','-protocol_whitelist','file,pipe','-ss',(string)$at,'-i',$path,'-frames:v','1','-vf','scale=640:-2','-f','image2pipe','-vcodec','mjpeg','pipe:1'],20);
+                        $jpeg=$this->execute('ffmpeg',['-nostdin','-v','error','-protocol_whitelist','file,pipe','-format_whitelist','mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,flv,ogg','-ss',(string)$at,'-i',$path,'-frames:v','1','-vf','scale=640:-2','-f','image2pipe','-vcodec','mjpeg','pipe:1'],20);
                         if(strlen($jpeg)>0&&strlen($jpeg)<=500000){$parts[]=['text'=>'Still frame at '.$this->timestamp($at)];$parts[]=['inline_data'=>['mime_type'=>'image/jpeg','data'=>base64_encode($jpeg)]];}
                     }
                 }
