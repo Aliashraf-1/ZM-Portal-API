@@ -391,8 +391,12 @@ class AdminTrainingModuleController extends Controller
     private function withUploadLock(Request $request, string $uploadId, callable $callback): JsonResponse
     {
         $bucket = substr(hash('sha256', $request->user()->id.':'.strtolower($uploadId)), 0, 2);
-        $path = storage_path('framework/cache/zd-upload-'.$bucket.'.lock');
-        $handle = fopen($path, 'c');
+        $directory = storage_path('framework/cache');
+        if (!is_dir($directory) && !@mkdir($directory, 0775, true) && !is_dir($directory)) {
+            abort(503, 'The upload lock directory is unavailable.');
+        }
+        $path = $directory.'/zd-upload-'.$bucket.'.lock';
+        $handle = @fopen($path, 'c');
         if ($handle === false) abort(503, 'The upload lock could not be opened.');
         try {
             if (!flock($handle, LOCK_EX)) abort(503, 'The upload lock could not be acquired.');
@@ -507,18 +511,23 @@ class AdminTrainingModuleController extends Controller
             $base = 'training-chunks/'.$request->user()->id.'/'.$data['upload_id'];
             $assembledRelative = $base.'/assembled.tmp';
 
-            // A repeat finalization can recover a committed resource even after the
-            // chunks have been removed. A different owner cannot find that receipt.
-            [$resource, $created] = DB::transaction(function () use ($data, $module, $section, $attributes, $stem, $media, $disk, $base, $assembledRelative): array {
-                $lockedModule = TrainingCourse::whereKey($module->id)->lockForUpdate()->firstOrFail();
-                if ($existing = $this->receiptResource($module->id, $stem)) {
+            // Keep the upload-session lock during assembly, but never hold a
+            // database row lock while scanning or concatenating large files.
+            $recover = function () use ($data, $module, $attributes, $stem): ?TrainingResource {
+                $existing = $this->receiptResource($module->id, $stem);
+                if ($existing) {
                     $this->assertReceiptMatches($existing, $attributes, $data['file_name']);
                     if (isset($data['file_size'])) {
                         $public = Storage::disk('public');
                         abort_unless($public->exists($existing->file_path) && (int) $public->size($existing->file_path) === (int) $data['file_size'], 409, 'The saved upload size does not match this file. No existing file was changed.');
                     }
-                    return [$existing, false];
                 }
+                return $existing;
+            };
+            $resource = $recover();
+            $created = false;
+            if (!$resource) {
+                $assemblyStarted = microtime(true);
                 $metaPath = $base.'/meta.json';
                 abort_unless($disk->exists($metaPath), 404, 'This upload session was not found.');
                 $meta = json_decode((string) $disk->get($metaPath), true);
@@ -528,46 +537,69 @@ class AdminTrainingModuleController extends Controller
                 for ($i = 0; $i < (int) $data['total_chunks']; $i++) {
                     $part = $base.'/chunks/'.$i.'.part';
                     abort_unless($disk->exists($part), 422, 'Upload is incomplete; one or more chunks are missing.');
-                    $parts[] = $part;
-                    $totalBytes += (int) $disk->size($part);
+                    $size = (int) $disk->size($part);
+                    $parts[] = [$part, $size];
+                    $totalBytes += $size;
                 }
                 abort_unless($totalBytes >= 1 && $totalBytes <= 2147483648, 422, 'The file must be larger than zero and no larger than 2048 MB.');
                 if (isset($data['file_size']) && (int) $data['file_size'] !== $totalBytes) {
                     throw ValidationException::withMessages(['file' => ['The assembled video is incomplete. Resume the original upload; no resource was created.']]);
                 }
                 $assembledPath = $disk->path($assembledRelative);
-                $output = fopen($assembledPath, 'wb');
-                if ($output === false) abort(503, 'Could not prepare the assembled upload.');
                 try {
-                    foreach ($parts as $part) {
-                        $input = $disk->readStream($part);
-                        if ($input === false) throw new \RuntimeException('An upload chunk could not be read.');
-                        try {
-                            if (stream_copy_to_stream($input, $output) !== $disk->size($part)) {
-                                throw new \RuntimeException('An upload chunk could not be assembled completely.');
+                    $output = @fopen($assembledPath, 'wb');
+                    if ($output === false) abort(503, 'Could not prepare the assembled upload.');
+                    try {
+                        foreach ($parts as [$part, $size]) {
+                            $input = $disk->readStream($part);
+                            if ($input === false) throw new \RuntimeException('An upload chunk could not be read.');
+                            try {
+                                if (stream_copy_to_stream($input, $output) !== $size) {
+                                    throw new \RuntimeException('An upload chunk could not be assembled completely.');
+                                }
+                            } finally {
+                                fclose($input);
                             }
-                        } finally {
-                            fclose($input);
                         }
+                        if (!fflush($output)) throw new \RuntimeException('The assembled upload could not be flushed.');
+                    } finally {
+                        fclose($output);
                     }
+                    clearstatcache(true, $assembledPath);
+                    if (filesize($assembledPath) !== $totalBytes) {
+                        throw new \RuntimeException('The assembled file size did not match the received chunks.');
+                    }
+                    $assemblyMs = (int) round((microtime(true) - $assemblyStarted) * 1000);
+                    $publishStarted = microtime(true);
+                    [$resource, $created] = DB::transaction(function () use ($data, $module, $section, $attributes, $stem, $media, $assembledPath, $recover): array {
+                        $lockedModule = TrainingCourse::whereKey($module->id)->lockForUpdate()->firstOrFail();
+                        // A direct upload or finalization may have committed while
+                        // we assembled. Recheck inside the same creation lock.
+                        if ($existing = $recover()) return [$existing, false];
+                        $fileData = $media->storeAssembled($assembledPath, $data['file_name'], $module->id, $data['type'], $stem, true);
+                        $resource = $lockedModule->allResources()->create($attributes + [
+                            'file_path' => $fileData['path'],
+                            'mime_type' => $fileData['mime_type'],
+                            'sort_order' => (int) $this->resourceQuery($module->id, $section?->id)->max('sort_order') + 1,
+                        ]);
+                        return [$resource, true];
+                    });
+                    // Timing data only, no credentials, user content, or filenames.
+                    try {
+                        \Illuminate\Support\Facades\Log::info('training_upload_finalization', [
+                            'module_id' => $module->id,
+                            'bytes' => $totalBytes,
+                            'chunks' => count($parts),
+                            'assembly_ms' => $assemblyMs,
+                            'publish_db_ms' => (int) round((microtime(true) - $publishStarted) * 1000),
+                        ]);
+                    } catch (\Throwable) { /* Logging must not change the outcome. */ }
                 } finally {
-                    fclose($output);
+                    // Only the derived assembly is disposable. The original
+                    // chunks remain available if validation or DB insertion fails.
+                    try { $disk->delete($assembledRelative); } catch (\Throwable) { /* Best effort. */ }
                 }
-
-                try {
-                    $fileData = $media->storeAssembled($assembledPath, $data['file_name'], $module->id, $data['type'], $stem);
-                    $resource = $lockedModule->allResources()->create($attributes + [
-                        'file_path' => $fileData['path'],
-                        'mime_type' => $fileData['mime_type'],
-                        'sort_order' => (int) $this->resourceQuery($module->id, $section?->id)->max('sort_order') + 1,
-                    ]);
-                    return [$resource, true];
-                } finally {
-                    // Only discard the derived assembly; original chunks survive a
-                    // failed DB write so a deliberate retry can safely recover it.
-                    $disk->delete($assembledRelative);
-                }
-            });
+            }
             $response = $this->receiptResponse($resource, $created ? 201 : 200);
             // Cleanup only this uploader's temporary session, after committed record
             // and file verification. Cleanup failure must not invalidate success.
@@ -575,7 +607,9 @@ class AdminTrainingModuleController extends Controller
                 try {
                     $disk->deleteDirectory($base);
                 } catch (\Throwable $exception) {
-                    \Illuminate\Support\Facades\Log::warning('Upload temporary cleanup failed', ['upload_id' => $data['upload_id'], 'module_id' => $module->id]);
+                    try {
+                        \Illuminate\Support\Facades\Log::warning('Upload temporary cleanup failed', ['module_id' => $module->id]);
+                    } catch (\Throwable) { /* The saved resource is still authoritative. */ }
                 }
             }
             return $response;

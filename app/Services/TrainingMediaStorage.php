@@ -37,7 +37,7 @@ class TrainingMediaStorage
     }
 
     /** @return array{path:string,mime_type:string} */
-    public function storeAssembled(string $temporaryPath, string $originalName, int $moduleId, string $type, ?string $receiptStem = null): array
+    public function storeAssembled(string $temporaryPath, string $originalName, int $moduleId, string $type, ?string $receiptStem = null, bool $derivedAssembly = false): array
     {
         $details = $this->inspect($temporaryPath, $originalName, $type);
         // Existing URLs never change. Only new operations use the receipt namespace.
@@ -52,6 +52,24 @@ class TrainingMediaStorage
                 abort(409, 'The upload reference already contains different bytes. No existing file was changed.');
             }
             return ['path' => $path, 'mime_type' => $details['mime_type']];
+        }
+
+        // A completed, validated assembly is immutable under the upload lock.
+        // On the same local filesystem, an atomic hard link publishes the exact
+        // bytes without copying the entire file a second time. link() never
+        // overwrites an existing destination; hosts that disallow it use the
+        // original streamed, size-verified staging path below.
+        if ($derivedAssembly && function_exists('link') && config('filesystems.disks.public.driver') === 'local') {
+            $disk->makeDirectory(dirname($path));
+            $target = $disk->path($path);
+            $sourceStat = @stat($temporaryPath);
+            $targetStat = @stat(dirname($target));
+            if ($sourceStat && $targetStat && $sourceStat['dev'] === $targetStat['dev'] && @link($temporaryPath, $target)) {
+                return ['path' => $path, 'mime_type' => $details['mime_type']];
+            }
+            if ($disk->exists($path)) {
+                abort(409, 'The upload reference already exists. No existing file was changed.');
+            }
         }
 
         // The configured public disk is local. Stage a unique file, then publish it
