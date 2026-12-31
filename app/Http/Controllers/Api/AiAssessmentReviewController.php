@@ -26,6 +26,21 @@ class AiAssessmentReviewController extends Controller
                 'questions'=>$this->manualItems($attempt),'objective_points'=>$attempt->result_snapshot['objectivePoints']??0,'total_points'=>$attempt->points_total];
         })->values(),'page'=>$page->currentPage(),'has_more'=>$page->hasMorePages()]);
     }
+    // Read-only results from the existing immutable attempt snapshots; no regrading.
+    public function results(int $testId): JsonResponse
+    {
+        TrainingTest::findOrFail($testId);
+        $page = TrainingTestAttempt::where('training_test_id', $testId)
+            ->with('user:id,name')->orderByDesc('id')->simplePaginate(20);
+        return $this->json(['attempts' => collect($page->items())->map(fn ($attempt) => [
+            'id' => $attempt->id, 'learner' => $attempt->user?->name,
+            'number' => $attempt->attempt_number, 'status' => $attempt->status,
+            'score' => $attempt->result_snapshot['score'] ?? $attempt->score,
+            'earned_points' => $attempt->points_earned, 'total_points' => $attempt->points_total,
+            'passed' => $attempt->passed, 'submitted_at' => $attempt->submitted_at?->toIso8601String(),
+        ])->values(), 'page' => $page->currentPage(), 'has_more' => $page->hasMorePages()]);
+    }
+
     private function manualItems(TrainingTestAttempt $attempt): array
     {
         $snap=collect($attempt->question_snapshot??[])->keyBy('id');

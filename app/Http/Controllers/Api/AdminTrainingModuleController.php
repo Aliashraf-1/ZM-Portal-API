@@ -554,7 +554,9 @@ class AdminTrainingModuleController extends Controller
             'title' => ['required', 'string', 'max:255'],
             'description' => ['nullable', 'string', 'max:4000'],
             'pass_percentage' => ['sometimes', 'integer', 'min:1', 'max:100'],
-            'placement_type' => ['sometimes', 'in:module,final,resource'],
+            'placement_type' => ['sometimes', 'in:module,final,resource,section'],
+            'section_id' => ['sometimes', 'nullable', 'integer'],
+            'duration_minutes' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:240'],
             'resource_id' => ['sometimes', 'nullable', 'integer', 'exists:training_resources,id'],
             'sort_order' => ['sometimes', 'integer', 'min:0', 'max:10000'],
             'answer_lock_mode' => ['sometimes', 'in:lock,changeable'],
@@ -577,10 +579,22 @@ class AdminTrainingModuleController extends Controller
                 $resourceId = $resource->id;
             }
 
+            $sectionId = null;
+            if ($placement === 'section') {
+                $section = $lockedModule->subsections()->whereKey($data['section_id'] ?? 0)->first();
+                if (!$section) throw ValidationException::withMessages(['section_id' => ['Choose a section in this module.']]);
+                $sectionId = (int) $section->id;
+                if ($data['is_published'] ?? true) throw ValidationException::withMessages(['is_published' => ['Create a draft and save valid questions before publishing a section assessment.']]);
+            }
+            $metadata = [];
+            if ($sectionId !== null || isset($data['duration_minutes'])) {
+                $metadata['zd_manual_settings'] = ['section_id' => $sectionId, 'duration_minutes' => $data['duration_minutes'] ?? null];
+            }
             return $lockedModule->trainingTests()->create([
                 'course_id' => $lockedModule->id,
                 'placement_type' => $placement,
                 'resource_id' => $resourceId,
+                'published_snapshot' => $metadata ?: null,
                 'title' => $data['title'],
                 'description' => $data['description'] ?? null,
                 'pass_percentage' => $data['pass_percentage'] ?? 70,
@@ -746,14 +760,27 @@ class AdminTrainingModuleController extends Controller
                 $job = \App\Models\TrainingAiGenerationJob::find($settings['generation_job_id'] ?? '');
                 if (!$job || $job->status !== 'complete') throw ValidationException::withMessages(['is_published' => ['Finish the requested AI generation before publishing.']]);
             }
+            $manual = $test->manualSettings();
             if ($placement === 'section') {
-                if (!$settings) throw ValidationException::withMessages(['placement_type' => ['Use AI assessment settings for section placement.']]);
                 $sectionId = $data['section_id'] ?? $test->sectionId();
                 if (!$module->subsections()->whereKey($sectionId)->exists()) throw ValidationException::withMessages(['section_id' => ['Choose a section in this module.']]);
-                $settings['section_id'] = (int) $sectionId;
-            } elseif ($settings) $settings['section_id'] = null;
+                if ($settings) $settings['section_id'] = (int) $sectionId;
+                else $manual['section_id'] = (int) $sectionId;
+            } else {
+                if ($settings) $settings['section_id'] = null;
+                elseif ($manual) $manual['section_id'] = null;
+            }
+            if (array_key_exists('duration_minutes', $data)) {
+                if ($settings) $settings['duration_minutes'] = $data['duration_minutes'];
+                elseif ($data['duration_minutes'] !== null || $manual) $manual['duration_minutes'] = $data['duration_minutes'];
+            }
             if ($settings) $data['published_snapshot'] = $settings;
-            unset($data['section_id']);
+            elseif ($manual) {
+                $snapshot = $test->published_snapshot ?? [];
+                $snapshot['zd_manual_settings'] = $manual;
+                $data['published_snapshot'] = $snapshot;
+            }
+            unset($data['section_id'], $data['duration_minutes']);
             if ($placement === 'resource') {
                 $resourceId = array_key_exists('resource_id', $data) ? $data['resource_id'] : $test->resource_id;
                 $resource = $module->allResources()->whereKey($resourceId ?? 0)->whereIn('type', ['pdf', 'video'])->first();
@@ -794,6 +821,7 @@ class AdminTrainingModuleController extends Controller
             'pass_percentage' => ['sometimes', 'integer', 'min:1', 'max:100'],
             'placement_type' => ['sometimes', 'in:module,final,resource,section'],
             'section_id' => ['sometimes','nullable','integer'],
+            'duration_minutes' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:240'],
             'resource_id' => ['sometimes', 'nullable', 'integer', 'exists:training_resources,id'],
             'sort_order' => ['sometimes', 'integer', 'min:0', 'max:10000'],
             'answer_lock_mode' => ['sometimes', 'in:lock,changeable'],

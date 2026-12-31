@@ -66,7 +66,7 @@ class AiAssessmentController extends Controller
             'difficulty'=>'required|in:easy,medium,hard,mixed','language'=>'required|in:English,Urdu','style'=>'required|in:conceptual,practical,mixed',
             'topic'=>'nullable|string|max:500','instructions'=>'nullable|string|max:2000',
             'points_per_question'=>'required|integer|min:1|max:100','total_marks'=>'nullable|integer|min:1|max:65535',
-            'pass_percentage'=>'required|integer|min:1|max:100','duration_minutes'=>'nullable|integer|min:1|max:240',
+            'pass_percentage'=>'required|integer|min:1|max:100','duration_minutes'=>'nullable|integer|min:1|max:240','max_attempts'=>'nullable|integer|min:1|max:100',
             'answer_lock_mode'=>'sometimes|in:lock,changeable','partial_credit'=>'sometimes|boolean',
         ]);
         $id=strtolower($data['request_id']);
@@ -131,7 +131,7 @@ class AiAssessmentController extends Controller
         $settings=[
             'title'=>$data['title'],'description'=>$data['description']??null,'placement_type'=>$data['placement_type'],
             'resource_id'=>$placementResource?->id,'section_id'=>$section?->id,'count'=>$count,'total_marks'=>$total,
-            'pass_percentage'=>(int)$data['pass_percentage'],'duration_minutes'=>$data['duration_minutes']??null,
+            'pass_percentage'=>(int)$data['pass_percentage'],'duration_minutes'=>$data['duration_minutes']??null,'max_attempts'=>$data['max_attempts']??null,
             'answer_lock_mode'=>$data['answer_lock_mode']??'changeable','difficulty'=>$data['difficulty'],'language'=>$data['language'],
             'style'=>$data['style'],'topic'=>$data['topic']??'','instructions'=>$data['instructions']??'','partial_credit'=>$data['partial_credit']??false,
             'resource_ids'=>$ids,'max_calls'=>(int)ceil($count/$limits['batchSize'])*3+5,
@@ -251,7 +251,7 @@ class AiAssessmentController extends Controller
                     $test=$module->trainingTests()->create([
                         'title'=>$settings['title'],'description'=>$settings['description']?:'AI-generated draft. Review all evidence, answers and rubrics before publishing.',
                         'placement_type'=>$settings['placement_type'],'resource_id'=>$settings['resource_id'],'pass_percentage'=>$settings['pass_percentage'],
-                        'answer_lock_mode'=>$settings['answer_lock_mode'],'is_published'=>false,'sort_order'=>(int)$module->trainingTests()->max('sort_order')+1,
+                        'answer_lock_mode'=>$settings['answer_lock_mode'],'max_attempts'=>$settings['max_attempts']??null,'is_published'=>false,'sort_order'=>(int)$module->trainingTests()->max('sort_order')+1,
                         // New AI drafts only. Existing snapshot values are never changed.
                         'published_snapshot'=>['format'=>'zd-ai-test-v1','generation_job_id'=>$job->id,'section_id'=>$settings['placement_type']==='section'?$settings['section_id']:null,'duration_minutes'=>$settings['duration_minutes'],'requested_count'=>$settings['count'],'requested_marks'=>$settings['total_marks']],
                     ]);

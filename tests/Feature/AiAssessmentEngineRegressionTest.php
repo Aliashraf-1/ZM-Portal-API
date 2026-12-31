@@ -248,4 +248,24 @@ class AiAssessmentEngineRegressionTest extends TestCase
         $this->assertSame($bytes,Storage::disk('public')->get($resource->file_path));
     }
 
+
+    public function test_manual_section_draft_and_timing_use_the_existing_assessment_records(): void
+    {
+        $section = $this->module->subsections()->create(['slug'=>'manual-section','title'=>'Manual section','section_type'=>'paragraph','is_active'=>true,'estimated_minutes'=>1]);
+        $other = TrainingCourse::create(['slug'=>'other-module','title'=>'Other','estimated_minutes'=>1,'is_active'=>true]);
+        $foreign = $other->subsections()->create(['slug'=>'foreign','title'=>'Other section','section_type'=>'paragraph','is_active'=>true,'estimated_minutes'=>1]);
+        $route = '/api/admin/training-modules/'.$this->module->id.'/test';
+        $payload = ['title'=>'Manual section assessment','placement_type'=>'section','section_id'=>$section->id,'duration_minutes'=>15,'max_attempts'=>2,'is_published'=>false];
+        $this->postJson($route,array_replace($payload,['section_id'=>$foreign->id]))->assertUnprocessable();
+        $id = $this->postJson($route,$payload)->assertCreated()->assertJsonPath('test.duration_minutes',15)->assertJsonPath('test.section_id',$section->id)->assertJsonPath('test.max_attempts',2)->json('test.id');
+        $this->getJson($route)->assertOk()->assertJsonPath('tests.0.id',$id);
+        $this->postJson($route.'/questions',['test_id'=>$id,'question'=>'Manual question?','question_type'=>'short_answer','correct_answer'=>'Manual answer','points'=>2])->assertCreated();
+        $this->putJson('/api/admin/training-tests/'.$id,['is_published'=>true,'duration_minutes'=>20])->assertOk()->assertJsonPath('test.is_published',true)->assertJsonPath('test.duration_minutes',20);
+        $this->getJson('/api/admin/training-tests/'.$id.'/results')->assertOk()->assertJsonCount(0,'attempts');
+        $this->assertDatabaseCount('training_tests',1);
+        $learner=User::create(['name'=>'Manual learner','email'=>'manual-learner@example.test','password'=>'test-only','role'=>'user']);
+        Sanctum::actingAs($learner);
+        $this->getJson('/api/admin/training-tests/'.$id.'/results')->assertForbidden();
+        Http::assertNothingSent();
+    }
 }

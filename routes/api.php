@@ -98,6 +98,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::post('/uploads/chunk', [AdminTrainingModuleController::class, 'uploadChunk'])->middleware(\App\Http\Middleware\UploadDiagnostics::class);
         Route::post('/uploads/complete', [AdminTrainingModuleController::class, 'completeUpload'])->middleware(\App\Http\Middleware\UploadDiagnostics::class);
 
+        Route::get('/training-tests/{testId}/results', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'results'])->whereNumber('testId');
         Route::get('/training-tests/{testId}/pending-reviews', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'index'])->whereNumber('testId');
         Route::post('/assessment-reviews/{attemptId}/suggest', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'suggest'])->whereNumber('attemptId')->middleware('throttle:10,1');
         Route::post('/assessment-reviews/{attemptId}/finalize', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'finalize'])->whereNumber('attemptId');

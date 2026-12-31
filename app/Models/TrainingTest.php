@@ -76,8 +76,23 @@ class TrainingTest extends Model
         return ($this->published_snapshot['format']??null)==='zd-ai-test-v1' ? $this->published_snapshot : [];
     }
 
-    public function sectionId(): ?int { return isset($this->aiSettings()['section_id']) ? (int)$this->aiSettings()['section_id'] : null; }
-    public function durationMinutes(): ?int { return isset($this->aiSettings()['duration_minutes']) ? (int)$this->aiSettings()['duration_minutes'] : null; }
+    public function manualSettings(): array
+    {
+        $settings = $this->published_snapshot['zd_manual_settings'] ?? [];
+        return is_array($settings) ? $settings : [];
+    }
+
+    public function sectionId(): ?int
+    {
+        $value = ($this->aiSettings() ?: $this->manualSettings())['section_id'] ?? null;
+        return $value === null ? null : (int) $value;
+    }
+
+    public function durationMinutes(): ?int
+    {
+        $value = ($this->aiSettings() ?: $this->manualSettings())['duration_minutes'] ?? null;
+        return $value === null ? null : (int) $value;
+    }
 
     /** A single learner response contract is used by module, resource and final tests. */
     public function learnerData(bool $available = true, bool $timedStarted = false): array
