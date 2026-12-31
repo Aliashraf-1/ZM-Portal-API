@@ -97,7 +97,7 @@ class TrainingTest extends Model
     /** A single learner response contract is used by module, resource and final tests. */
     public function learnerData(bool $available = true, bool $timedStarted = false): array
     {
-        return [
+        $data = [
             'id' => $this->id,
             'courseId' => (int) $this->course_id,
             'placementType' => $this->placement_type,
@@ -122,6 +122,11 @@ class TrainingTest extends Model
                 'sortOrder' => (int) $question->sort_order,
             ])->values()->all() : [],
         ];
+        if ($available) {
+            $translations=app(\App\Services\AssessmentTranslationService::class)->learner($this, !$this->durationMinutes() || $timedStarted);
+            if ($translations) $data['translations']=$translations;
+        }
+        return $data;
     }
 
     public function course()

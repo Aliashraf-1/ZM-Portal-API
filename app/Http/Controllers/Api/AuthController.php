@@ -32,6 +32,7 @@ class AuthController extends Controller
             'role' => 'user',
         ]);
 
+        app(\App\Services\PortalNotificationService::class)->record($user,'registration','registration:'.$user->id,'New user registered',$user->name.' registered for the learning portal.');
         return response()->json(['user' => $this->safeUser($user)], 201);
     }
 
@@ -53,8 +54,9 @@ class AuthController extends Controller
             app(\App\Services\VideoProgressSchema::class)->tryPrepare();
         }
 
-        $token = $user->createToken($request->userAgent() ?: 'zameen-dost-web')->plainTextToken;
-        return response()->json(['token' => $token, 'user' => $this->safeUser($user)]);
+        $issued = $user->createToken($request->userAgent() ?: 'zameen-dost-web');
+        app(\App\Services\PortalNotificationService::class)->record($user,'login','login:'.$issued->accessToken->getKey(),'Successful sign-in',$user->name.' signed in to the learning portal.');
+        return response()->json(['token' => $issued->plainTextToken, 'user' => $this->safeUser($user)]);
     }
 
     public function me(Request $request): JsonResponse

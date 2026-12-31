@@ -115,6 +115,8 @@ class AiAssessmentReviewController extends Controller
             }
             return ['id'=>$attempt->id,'status'=>'completed','score'=>$snapshot['score'],'earned_points'=>$earned,'total_points'=>$total,'passed'=>$passed];
         },3);
+        $learner=User::find($original->user_id);
+        if($learner) app(\App\Services\PortalNotificationService::class)->result($learner,(int)$original->id,(string)$original->test_title,$saved);
         return $this->json(['result'=>$saved]);
     }
     private function json(array $body,int $status=200):JsonResponse {return response()->json($body,$status,['Cache-Control'=>'private, no-store'],JSON_INVALID_UTF8_SUBSTITUTE|JSON_UNESCAPED_UNICODE);}

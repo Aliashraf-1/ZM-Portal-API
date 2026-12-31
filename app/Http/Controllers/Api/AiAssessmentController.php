@@ -95,7 +95,7 @@ class AiAssessmentController extends Controller
         if (!$ids&&!empty($data['video_transcripts'])) $this->invalid('video_transcripts','Transcripts must belong to selected videos.');
         $sources=[];
         if ($ids) foreach ($reader->collect($module,$ids,$data['video_transcripts']??[],$limits['sourceCharacters'],true) as $source) {
-            $sources[]=['id'=>'resource:'.$source['resource_id'],'label'=>$source['title'],'text'=>$source['text']];
+            $sources[]=['id'=>'resource:'.$source['resource_id'],'label'=>$source['title'],'text'=>$source['text']]+(isset($source['analysis'])?['analysis'=>$source['analysis']]:[]);
         }
         if ($data['include_module_text']??false) {
             $sources[]=['id'=>'module:'.$moduleId,'label'=>'Module text','text'=>implode(' ',[$module->short_description,$module->hero_description,$module->overview])];
@@ -112,7 +112,7 @@ class AiAssessmentController extends Controller
             while ($start<$length) {
                 $chunk=mb_substr($raw,$start,10000);
                 if ($start+10000<$length && ($last=mb_strrpos($chunk,' '))!==false && $last>8000) $chunk=mb_substr($chunk,0,$last);
-                $chunks[]=['id'=>$source['id'].':'.$part++,'label'=>$source['label'],'text'=>$chunk];
+                $chunks[]=['id'=>$source['id'].':'.$part++,'label'=>$source['label'],'text'=>$chunk]+(isset($source['analysis'])?['analysis'=>$source['analysis']]:[]);
                 if ($start+mb_strlen($chunk)>=$length) break;
                 $start+=max(1,mb_strlen($chunk)-250);
             }

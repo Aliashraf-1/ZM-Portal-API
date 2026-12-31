@@ -35,6 +35,11 @@ Route::get('/training/media/{resourceId}/{tokenId}', [TrainingResourceAccessCont
     ->whereNumber('resourceId')->whereNumber('tokenId')->middleware('signed:relative')->name('training.video.stream');
 
 Route::middleware('auth:sanctum')->group(function (): void {
+    Route::get('/notifications', [\App\Http\Controllers\Api\PortalNotificationController::class,'index'])->middleware('throttle:60,1');
+    Route::post('/notifications/read-all', [\App\Http\Controllers\Api\PortalNotificationController::class,'readAll']);
+    Route::post('/notifications/{id}/read', [\App\Http\Controllers\Api\PortalNotificationController::class,'read'])->whereNumber('id');
+    Route::get('/notifications/preferences', [\App\Http\Controllers\Api\PortalNotificationController::class,'preferences']);
+    Route::put('/notifications/preferences', [\App\Http\Controllers\Api\PortalNotificationController::class,'savePreference']);
     Route::get('/training/resources/{resourceId}/playback', [TrainingResourceAccessController::class, 'playback'])->whereNumber('resourceId');
     Route::get('/training/resources/{resourceId}/content', [TrainingResourceAccessController::class, 'content'])
         ->whereNumber('resourceId')->name('training.resources.content');
@@ -59,6 +64,12 @@ Route::middleware('auth:sanctum')->group(function (): void {
     Route::post('/applications/{application}/quiz/submit', [ApplicationController::class, 'submitTest']);
 
     Route::prefix('admin')->middleware('admin')->group(function (): void {
+        Route::get('/users/{userId}/activity', [\App\Http\Controllers\Api\PortalNotificationController::class,'activity'])->whereNumber('userId');
+        Route::get('/users/{userId}/notification-mute', [\App\Http\Controllers\Api\PortalNotificationController::class,'muteState'])->whereNumber('userId');
+        Route::put('/users/{userId}/notification-mute', [\App\Http\Controllers\Api\PortalNotificationController::class,'mute'])->whereNumber('userId');
+        Route::post('/notifications/preview', [\App\Http\Controllers\Api\PortalNotificationController::class,'preview'])->middleware('throttle:20,1');
+        Route::post('/notifications/send', [\App\Http\Controllers\Api\PortalNotificationController::class,'send'])->middleware('throttle:10,1');
+        Route::get('/notifications/sent', [\App\Http\Controllers\Api\PortalNotificationController::class,'sent']);
         Route::get('/dashboard', [AdminController::class, 'dashboard']);
         Route::get('/users', [AdminController::class, 'users']);
         Route::get('/users/{userId}', [AdminController::class, 'userDetail'])->whereNumber('userId');
@@ -99,10 +110,17 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::post('/uploads/chunk', [AdminTrainingModuleController::class, 'uploadChunk'])->middleware(\App\Http\Middleware\UploadDiagnostics::class);
         Route::post('/uploads/complete', [AdminTrainingModuleController::class, 'completeUpload'])->middleware(\App\Http\Middleware\UploadDiagnostics::class);
 
+        Route::get('/training-tests/{testId}/translations/{language}', [\App\Http\Controllers\Api\AssessmentTranslationController::class,'show'])->whereNumber('testId')->whereIn('language',['en','ur']);
+        Route::post('/training-tests/{testId}/translations/{language}/step', [\App\Http\Controllers\Api\AssessmentTranslationController::class,'step'])->whereNumber('testId')->whereIn('language',['en','ur'])->middleware('throttle:30,1');
+        Route::put('/training-tests/{testId}/translations/{language}', [\App\Http\Controllers\Api\AssessmentTranslationController::class,'save'])->whereNumber('testId')->whereIn('language',['en','ur']);
+        Route::post('/training-tests/{testId}/translations/{language}/approve', [\App\Http\Controllers\Api\AssessmentTranslationController::class,'approve'])->whereNumber('testId')->whereIn('language',['en','ur']);
         Route::get('/training-tests/{testId}/results', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'results'])->whereNumber('testId');
         Route::get('/training-tests/{testId}/pending-reviews', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'index'])->whereNumber('testId');
         Route::post('/assessment-reviews/{attemptId}/suggest', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'suggest'])->whereNumber('attemptId')->middleware('throttle:10,1');
         Route::post('/assessment-reviews/{attemptId}/finalize', [\App\Http\Controllers\Api\AiAssessmentReviewController::class, 'finalize'])->whereNumber('attemptId');
+        Route::get('/training-resources/{resourceId}/video-analysis', [\App\Http\Controllers\Api\VideoAnalysisController::class, 'show'])->whereNumber('resourceId');
+        Route::post('/training-resources/{resourceId}/video-analysis', [\App\Http\Controllers\Api\VideoAnalysisController::class, 'start'])->whereNumber('resourceId')->middleware('throttle:10,1');
+        Route::post('/training-resources/{resourceId}/video-analysis/step', [\App\Http\Controllers\Api\VideoAnalysisController::class, 'step'])->whereNumber('resourceId')->middleware('throttle:30,1');
         Route::post('/ai-assessments/probe', [\App\Http\Controllers\Api\AiAssessmentController::class, 'probe'])->middleware('throttle:3,1');
         Route::get('/ai-assessments/configuration', [\App\Http\Controllers\Api\AiAssessmentController::class, 'configuration']);
         Route::get('/training-modules/{moduleId}/ai-jobs', [\App\Http\Controllers\Api\AiAssessmentController::class, 'index'])->whereNumber('moduleId');

@@ -14,6 +14,17 @@ return [
     |
     */
 
+    'video_analysis' => [
+        'ffmpeg' => env('AI_VIDEO_FFMPEG', '/usr/bin/ffmpeg'),
+        'ffprobe' => env('AI_VIDEO_FFPROBE', '/usr/bin/ffprobe'),
+        'provider' => env('AI_TRANSCRIPTION_PROVIDER', 'auto'),
+        'key' => env('AI_TRANSCRIPTION_API_KEY'),
+        'model' => env('AI_TRANSCRIPTION_MODEL'),
+        'visual' => (bool) env('AI_VIDEO_VISUAL_ANALYSIS', false),
+        'max_minutes' => (int) env('AI_VIDEO_MAX_MINUTES', 120),
+        'max_calls' => (int) env('AI_VIDEO_MAX_CALLS', 80),
+        'daily_calls' => (int) env('AI_VIDEO_DAILY_CALLS_PER_ADMIN', 80),
+    ],
     'openai' => [
         'url' => env('OPENAI_BASE_URL', 'https://api.openai.com/v1'),
         'key' => env('OPENAI_API_KEY'),

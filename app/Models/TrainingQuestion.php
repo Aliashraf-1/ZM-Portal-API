@@ -109,7 +109,7 @@ class TrainingQuestion extends Model
         return trim($submitted)!==''?trim($submitted):null;
     }
 
-    public function evaluate(string $submitted): array
+    public function evaluate(string $submitted,array $approvedAliases=[]): array
     {
         if($this->requiresReview())return ['correct'=>null,'points'=>null,'answer'=>$this->correct_answer];
         if($this->question_type==='multiple_select'){
@@ -122,7 +122,9 @@ class TrainingQuestion extends Model
             if(!$correct&&($this->aiDetails()['partial_credit']??false))$points=intdiv(max(0,$hits-$wrong)*$this->points,count($keys));
             return ['correct'=>$correct,'points'=>$points,'answer'=>json_encode($keys,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE)];
         }
-        $accepted=array_map($this->normalizeAnswer(...),$this->acceptedAnswers());
+        $values=$this->acceptedAnswers();
+        if(in_array($this->question_type,['short_answer','fill_blank'],true))$values=array_merge($values,$approvedAliases);
+        $accepted=array_map($this->normalizeAnswer(...),$values);
         $correct=in_array($this->normalizeAnswer($submitted),$accepted,true);
         return ['correct'=>$correct,'points'=>$correct?$this->points:0,'answer'=>$this->correct_answer];
     }
