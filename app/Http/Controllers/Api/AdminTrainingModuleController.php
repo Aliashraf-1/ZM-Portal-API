@@ -297,12 +297,16 @@ class AdminTrainingModuleController extends Controller
             'type' => ['required', 'in:video,pdf,image'],
             'title' => ['nullable', 'string', 'max:255'],
             'file' => ['required', 'file', 'max:2097152'],
+            'file_size' => ['sometimes', 'integer', 'min:1', 'max:2147483648'],
             'section_id' => ['nullable', 'integer', 'exists:training_subsections,id'],
             'duration_minutes' => ['required_if:type,video', 'nullable', 'integer', 'min:1', 'max:120'],
             'required_minutes' => ['sometimes', 'nullable', 'integer', 'min:0', 'max:600'],
         ]);
         $section = $this->sectionForModule($module, $data['section_id'] ?? null);
         $file = $data['file'];
+        if (isset($data['file_size']) && (int) $data['file_size'] !== (int) $file->getSize()) {
+            throw ValidationException::withMessages(['file' => ['The received file size differs from the original file. The video was not saved.']]);
+        }
         $attributes = $this->uploadAttributes($data, $section, $file->getClientOriginalName());
         $stem = !empty($data['upload_id']) ? $this->receiptStem($request, $moduleId, $data['upload_id']) : null;
         // Serialize creation and sort allocation for a module; an interrupted DB
@@ -399,6 +403,36 @@ class AdminTrainingModuleController extends Controller
         }
     }
 
+    // Check one acknowledged chunk without sending its bytes again. Only the
+    // authenticated uploader's private temporary session is ever inspected.
+    public function checkUploadChunk(Request $request, string $uploadId, int $chunkIndex): JsonResponse
+    {
+        abort_unless(Str::isUuid($uploadId) && $chunkIndex >= 0 && $chunkIndex < 512, 404);
+        $data = $request->validate([
+            'total_chunks' => ['required', 'integer', 'min:1', 'max:512'],
+            'chunk_bytes' => ['required', 'integer', 'min:1', 'max:10485760'],
+            'sha256' => ['required', 'string', 'regex:/^[a-f0-9]{64}$/'],
+        ]);
+        abort_unless($chunkIndex < (int) $data['total_chunks'], 422, 'The chunk index is outside the upload.');
+        return $this->withUploadLock($request, $uploadId, function () use ($request, $uploadId, $chunkIndex, $data): JsonResponse {
+            $disk = Storage::disk('local');
+            $base = 'training-chunks/'.$request->user()->id.'/'.$uploadId;
+            $metaPath = $base.'/meta.json';
+            $part = $base.'/chunks/'.$chunkIndex.'.part';
+            $result = ['upload_id' => $uploadId, 'chunk_index' => $chunkIndex, 'stored' => false];
+            if ($disk->exists($metaPath)) {
+                $meta = json_decode((string) $disk->get($metaPath), true);
+                abort_unless(($meta['total_chunks'] ?? null) === (int) $data['total_chunks'], 409, 'The chunk count changed during this upload. Select the original file.');
+                if ($disk->exists($part)) {
+                    $hash = hash_file('sha256', $disk->path($part));
+                    abort_unless((int) $disk->size($part) === (int) $data['chunk_bytes'] && $hash && hash_equals($hash, $data['sha256']), 409, 'A different chunk is already saved at this index. Select the original file.');
+                    $result['stored'] = true;
+                }
+            }
+            return response()->json($result)->header('Cache-Control', 'private, no-store');
+        });
+    }
+
     public function uploadChunk(Request $request): JsonResponse
     {
         $data = $request->validate([
@@ -406,7 +440,11 @@ class AdminTrainingModuleController extends Controller
             'chunk_index' => ['required', 'integer', 'min:0', 'max:511'],
             'total_chunks' => ['required', 'integer', 'min:1', 'max:512'],
             'file' => ['required', 'file', 'max:10240'],
+            'chunk_bytes' => ['sometimes', 'integer', 'min:1', 'max:10485760'],
         ]);
+        if (isset($data['chunk_bytes']) && (int) $data['chunk_bytes'] !== (int) $data['file']->getSize()) {
+            throw ValidationException::withMessages(['file' => ['The video chunk was not received completely. Resume the original upload.']]);
+        }
         if ($data['chunk_index'] >= $data['total_chunks']) {
             throw ValidationException::withMessages(['chunk_index' => ['The chunk index must be lower than total_chunks.']]);
         }
@@ -452,6 +490,7 @@ class AdminTrainingModuleController extends Controller
             'upload_id' => ['required', 'uuid'],
             'total_chunks' => ['required', 'integer', 'min:1', 'max:512'],
             'file_name' => ['required', 'string', 'max:255'],
+            'file_size' => ['sometimes', 'integer', 'min:1', 'max:2147483648'],
             'module_id' => ['required', 'integer', 'exists:training_courses,id'],
             'type' => ['required', 'in:video,pdf,image'],
             'title' => ['nullable', 'string', 'max:255'],
@@ -474,6 +513,10 @@ class AdminTrainingModuleController extends Controller
                 $lockedModule = TrainingCourse::whereKey($module->id)->lockForUpdate()->firstOrFail();
                 if ($existing = $this->receiptResource($module->id, $stem)) {
                     $this->assertReceiptMatches($existing, $attributes, $data['file_name']);
+                    if (isset($data['file_size'])) {
+                        $public = Storage::disk('public');
+                        abort_unless($public->exists($existing->file_path) && (int) $public->size($existing->file_path) === (int) $data['file_size'], 409, 'The saved upload size does not match this file. No existing file was changed.');
+                    }
                     return [$existing, false];
                 }
                 $metaPath = $base.'/meta.json';
@@ -489,6 +532,9 @@ class AdminTrainingModuleController extends Controller
                     $totalBytes += (int) $disk->size($part);
                 }
                 abort_unless($totalBytes >= 1 && $totalBytes <= 2147483648, 422, 'The file must be larger than zero and no larger than 2048 MB.');
+                if (isset($data['file_size']) && (int) $data['file_size'] !== $totalBytes) {
+                    throw ValidationException::withMessages(['file' => ['The assembled video is incomplete. Resume the original upload; no resource was created.']]);
+                }
                 $assembledPath = $disk->path($assembledRelative);
                 $output = fopen($assembledPath, 'wb');
                 if ($output === false) abort(503, 'Could not prepare the assembled upload.');

@@ -95,6 +95,7 @@ Route::middleware('auth:sanctum')->group(function (): void {
         Route::delete('/training-resources/{id}', [AdminTrainingModuleController::class, 'destroyResource'])->whereNumber('id');
 
         Route::get('/training-modules/{moduleId}/uploads/{uploadId}', [AdminTrainingModuleController::class, 'uploadReceipt'])->middleware(\App\Http\Middleware\UploadDiagnostics::class)->whereNumber('moduleId');
+        Route::get('/uploads/{uploadId}/chunks/{chunkIndex}', [AdminTrainingModuleController::class, 'checkUploadChunk'])->whereNumber('chunkIndex')->middleware(\App\Http\Middleware\UploadDiagnostics::class);
         Route::post('/uploads/chunk', [AdminTrainingModuleController::class, 'uploadChunk'])->middleware(\App\Http\Middleware\UploadDiagnostics::class);
         Route::post('/uploads/complete', [AdminTrainingModuleController::class, 'completeUpload'])->middleware(\App\Http\Middleware\UploadDiagnostics::class);
 
