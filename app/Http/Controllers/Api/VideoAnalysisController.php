@@ -89,6 +89,8 @@ class VideoAnalysisController extends Controller
             $this->query($resource,$media)->where('lease',$lease)->update($patch+['status'=>($patch['stage']??'')==='complete'?'complete':'ready','lease'=>null,'lease_until'=>null,'message'=>null,'updated_at'=>now()]);
             return response()->json(['job'=>$this->result($this->query($resource,$media)->first())]);
         }catch(\Throwable $e){
+            if (app()->runningUnitTests() && !($e instanceof AiGenerationException)) throw $e;
+            if (!($e instanceof AiGenerationException)) \Illuminate\Support\Facades\Log::warning('Video analysis step failed', ['exception_class'=>get_class($e),'resource_id'=>$resourceId,'stage'=>$row->stage]);
             $error=$e instanceof AiGenerationException?$e:new AiGenerationException('Video analysis could not finish this step. Previously committed segments are preserved.',503,'video_analysis');
             $this->query($resource,$media)->where('lease',$lease)->update(['status'=>'paused','lease'=>null,'lease_until'=>null,'message'=>mb_substr($error->getMessage(),0,500),'updated_at'=>now()]);
             return response()->json(['message'=>$error->getMessage(),'code'=>$error->errorCode,'job'=>$this->result($this->query($resource,$media)->first())],$error->status);
