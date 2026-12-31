@@ -48,10 +48,15 @@ class TrainingGenerationSource
                 $this->invalid('source_resource_ids', 'Only PDFs and videos can be used to generate a test.');
             }
 
+            $analysis = null;
             if ($resource->type === 'pdf') {
                 $text = $this->pdfText($resource, $useSavedTranscripts);
             } else {
                 $text = $transcripts[$resourceId] ?? ($useSavedTranscripts ? $this->captionText((string) $resource->transcript_text) : '');
+                if ($text === '' && $useSavedTranscripts) {
+                    $analysis = app(VideoAnalysisService::class)->cached($resource);
+                    if ($analysis) $text = $analysis['transcript'];
+                }
                 if ($text === '') {
                     $this->invalid('video_transcripts', 'Add the actual transcript or captions for “'.$resource->title.'”. A video URL or title does not contain the lesson content.');
                 }
@@ -75,7 +80,7 @@ class TrainingGenerationSource
                 'type' => $resource->type,
                 'title' => (string) $resource->title,
                 'text' => $text,
-            ];
+            ] + ($analysis ? ['analysis' => $analysis['analysis']] : []);
         }
 
         return $sources;
