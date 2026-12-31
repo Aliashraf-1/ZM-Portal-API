@@ -238,6 +238,78 @@ class MediaUploadRegressionTest extends TestCase
         $this->assertSame([], Storage::disk('local')->allFiles());
     }
 
+
+    public function test_video_chunk_checkpoint_is_read_only_owned_and_hash_checked(): void
+    {
+        Sanctum::actingAs($this->admin);
+        $id = (string) Str::uuid();
+        $bytes = 'isolated video chunk';
+        $query = '?'.http_build_query(['total_chunks' => 2, 'chunk_bytes' => strlen($bytes), 'sha256' => hash('sha256', $bytes)]);
+        $endpoint = '/api/admin/uploads/'.$id.'/chunks/0';
+        $this->getJson($endpoint.$query)->assertOk()->assertJsonPath('stored', false);
+        $this->assertSame([], Storage::disk('local')->allFiles());
+        $this->postJson('/api/admin/uploads/chunk', [
+            'upload_id' => $id, 'chunk_index' => 0, 'total_chunks' => 2,
+            'chunk_bytes' => strlen($bytes) + 1, 'file' => UploadedFile::fake()->createWithContent('part.bin', $bytes),
+        ])->assertUnprocessable()->assertJsonValidationErrors('file');
+        $this->assertSame([], Storage::disk('local')->allFiles());
+        $this->postJson('/api/admin/uploads/chunk', [
+            'upload_id' => $id, 'chunk_index' => 0, 'total_chunks' => 2,
+            'chunk_bytes' => strlen($bytes), 'file' => UploadedFile::fake()->createWithContent('part.bin', $bytes),
+        ])->assertOk();
+        $this->getJson($endpoint.$query)->assertOk()->assertJsonPath('stored', true)->assertJsonPath('chunk_index', 0);
+        $this->getJson($endpoint.'?'.http_build_query(['total_chunks' => 2, 'chunk_bytes' => strlen($bytes), 'sha256' => str_repeat('a', 64)]))->assertConflict();
+        $this->assertSame($bytes, Storage::disk('local')->get('training-chunks/'.$this->admin->id.'/'.$id.'/chunks/0.part'));
+        $other = User::create(['name'=>'Other uploader','email'=>'other-video-check@example.test','password'=>'test-password','role'=>'admin']);
+        Sanctum::actingAs($other);
+        $this->getJson($endpoint.$query)->assertOk()->assertJsonPath('stored', false);
+        $learner = User::create(['name'=>'Learner','email'=>'video-check-learner@example.test','password'=>'test-password','role'=>'user']);
+        Sanctum::actingAs($learner);
+        $this->getJson($endpoint.$query)->assertForbidden();
+        $this->assertDatabaseCount('training_resources', 0);
+        $this->assertSame([], Storage::disk('public')->allFiles());
+    }
+
+    public function test_video_byte_count_mismatch_never_creates_or_replaces_a_resource(): void
+    {
+        Sanctum::actingAs($this->admin);
+        // A minimal MP4 container signature for testing byte transport and MIME
+        // inspection, not a video decoding or playback fixture.
+        $bytes = hex2bin('00000018667479706d703432000000006d70343269736f6d');
+        $existing = $this->module->allResources()->create([
+            'type'=>'video','source'=>'upload','title'=>'Existing historical video',
+            'file_path'=>'training/historical.mp4','mime_type'=>'video/mp4','duration_minutes'=>3,
+        ]);
+        Storage::disk('public')->put($existing->file_path, $bytes.'old');
+        $before = $existing->fresh()->getRawOriginal();
+        $id = (string) Str::uuid();
+        $this->postJson($this->uploadEndpoint(false), [
+            'upload_id'=>$id,'type'=>'video','title'=>'New video','duration_minutes'=>2,
+            'file_size'=>strlen($bytes)+1,'file'=>UploadedFile::fake()->createWithContent('video.mp4',$bytes),
+        ])->assertUnprocessable()->assertJsonValidationErrors('file');
+        $this->assertDatabaseCount('training_resources', 1);
+        foreach ([substr($bytes,0,12),substr($bytes,12)] as $index=>$part) {
+            $this->postJson('/api/admin/uploads/chunk', [
+                'upload_id'=>$id,'chunk_index'=>$index,'total_chunks'=>2,'chunk_bytes'=>strlen($part),
+                'file'=>UploadedFile::fake()->createWithContent('part.bin',$part),
+            ])->assertOk();
+        }
+        $payload=['upload_id'=>$id,'total_chunks'=>2,'file_name'=>'video.mp4','module_id'=>$this->module->id,'type'=>'video','title'=>'New video','duration_minutes'=>2];
+        $this->postJson('/api/admin/uploads/complete', $payload+['file_size'=>strlen($bytes)+1])->assertUnprocessable()->assertJsonValidationErrors('file');
+        $this->assertDatabaseCount('training_resources', 1);
+        $this->assertSame($before,$existing->fresh()->getRawOriginal());
+        $this->assertSame($bytes.'old',Storage::disk('public')->get($existing->file_path));
+        $this->assertTrue(Storage::disk('local')->exists('training-chunks/'.$this->admin->id.'/'.$id.'/chunks/0.part'));
+        $response=$this->postJson('/api/admin/uploads/complete', $payload+['file_size'=>strlen($bytes)])->assertCreated();
+        $created=TrainingResource::findOrFail($response->json('resource.id'));
+        $this->assertSame($bytes,Storage::disk('public')->get($created->file_path));
+        $this->postJson('/api/admin/uploads/complete', $payload+['file_size'=>strlen($bytes)])->assertOk()->assertJsonPath('resource.id',$created->id);
+        $this->postJson('/api/admin/uploads/complete', $payload+['file_size'=>strlen($bytes)+1])->assertConflict();
+        $this->assertSame($before,$existing->fresh()->getRawOriginal());
+        $this->assertSame($bytes.'old',Storage::disk('public')->get($existing->file_path));
+        $this->assertDatabaseCount('training_resources', 2);
+    }
+
     private function uploadEndpoint(bool $legacy): string
     {
         return $legacy
