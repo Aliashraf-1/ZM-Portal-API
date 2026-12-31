@@ -509,7 +509,9 @@ class AdminTrainingModuleController extends Controller
         return $this->withUploadLock($request, $data['upload_id'], function () use ($request, $data, $module, $section, $attributes, $stem, $media): JsonResponse {
             $disk = Storage::disk('local');
             $base = 'training-chunks/'.$request->user()->id.'/'.$data['upload_id'];
-            $assembledRelative = $base.'/assembled.tmp';
+            // A failed cleanup must never let a retry truncate an inode already
+            // published through the atomic-link fast path.
+            $assembledRelative = $base.'/'.Str::uuid().'.assembled.tmp';
 
             // Keep the upload-session lock during assembly, but never hold a
             // database row lock while scanning or concatenating large files.
