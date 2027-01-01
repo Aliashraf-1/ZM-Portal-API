@@ -7,6 +7,7 @@ use App\Models\TrainingResource;
 use App\Services\AiAssessmentProvider;
 use App\Services\AiAssessmentSettings;
 use App\Services\VideoAnalysisService;
+use App\Services\GeminiVideoAnalysisService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\RateLimiter;
@@ -26,7 +27,10 @@ class VideoAnalysisController extends Controller
     }
     private function result($row): array
     {
-        return ['id'=>$row->id,'status'=>$row->status,'stage'=>$row->stage,'duration_seconds'=>(int)$row->duration_seconds,'processed_seconds'=>(int)$row->offset_seconds,'calls'=>(int)$row->calls,'language'=>$row->language,'method'=>$row->method,'message'=>$row->message,'transcript'=>$row->status==='complete'?$row->transcript:null,'analysis'=>$row->analysis?json_decode($row->analysis,true):null];
+        // The analysis column temporarily holds a private remote file receipt.
+        // Never expose provider file identifiers or session URLs to the browser.
+        $complete=$row->status==='complete';
+        return ['id'=>$row->id,'status'=>$row->status,'stage'=>$row->stage,'duration_seconds'=>(int)$row->duration_seconds,'processed_seconds'=>(int)$row->offset_seconds,'calls'=>(int)$row->calls,'language'=>$row->language,'method'=>$row->method,'message'=>$row->message,'transcript'=>$complete?$row->transcript:null,'visual_notes'=>$complete?$row->visual_notes:null,'analysis'=>$complete&&$row->analysis?json_decode($row->analysis,true):null,'retry_after_ms'=>$row->stage==='gemini_wait'?8000:1000];
     }
     private function failure(AiGenerationException $e)
     {
@@ -41,10 +45,11 @@ class VideoAnalysisController extends Controller
     }
     public function start(Request $request,int $resourceId)
     {
-        $request->validate(['consent'=>'accepted']);
+        $request->validate(['consent'=>'accepted']+($this->service->usesNativeGemini()?['native_video_consent'=>['accepted']]:[]),['native_video_consent.accepted'=>'Approve sending the complete selected video to Gemini using the updated analysis interface.']);
         $resource=$this->resource($resourceId);
         try{$media=$this->service->media($resource);}catch(AiGenerationException $e){return $this->failure($e);}
-        DB::table(VideoAnalysisService::TABLE)->insertOrIgnore(['resource_id'=>$resource->id,'fingerprint'=>$media['fingerprint'],'status'=>'ready','stage'=>'inspect','created_at'=>now(),'updated_at'=>now()]);
+        $native=$this->service->usesNativeGemini();
+        DB::table(VideoAnalysisService::TABLE)->insertOrIgnore(['resource_id'=>$resource->id,'fingerprint'=>$media['fingerprint'],'status'=>'ready','stage'=>$native?'gemini_upload':'inspect','method'=>$native?'gemini_native_video':null,'created_at'=>now(),'updated_at'=>now()]);
         return response()->json(['job'=>$this->result($this->query($resource,$media)->first())]);
     }
     public function step(Request $request,int $resourceId,AiAssessmentProvider $provider)
@@ -57,7 +62,11 @@ class VideoAnalysisController extends Controller
             $row=$query->lockForUpdate()->first();
             abort_unless($row,404,'Start video analysis first.');
             if($row->status==='complete'||($row->lease_until&&strtotime($row->lease_until)>time()))return $row;
-            $cost=$row->stage==='inspect'?0:1;
+            if($row->stage==='gemini_wait'){
+                $receipt=json_decode($row->analysis??'{}',true);
+                if((int)($receipt['poll_after']??0)>time())return $row;
+            }
+            $cost=in_array($row->stage,['inspect','gemini_wait'],true)?0:1;
             if($cost){
                 $cap=max(1,min(180,(int)config('services.video_analysis.max_calls',80)));
                 abort_if($row->calls>=$cap,422,'Video analysis call limit reached. Saved work is preserved.');
@@ -73,7 +82,11 @@ class VideoAnalysisController extends Controller
         if(!$reserved)return response()->json(['job'=>$this->result($row)]);
         try{
             $patch=[];
-            if($row->stage==='inspect')$patch=$this->service->inspect($resource,$media['path']);
+            if(str_starts_with($row->stage,'gemini_')){
+                if(!$this->service->usesNativeGemini())throw new AiGenerationException('Configure the Gemini video provider before resuming this job.',503,'video_provider');
+                $patch=app(GeminiVideoAnalysisService::class)->advance($row,$media['path'],$provider,$this->service);
+            }
+            elseif($row->stage==='inspect')$patch=$this->service->inspect($resource,$media['path']);
             elseif($row->stage==='transcribe'){
                 $segment=$this->service->transcribe($media['path'],(int)$row->offset_seconds,(int)$row->duration_seconds);
                 $transcript=trim(($row->transcript??'')."\n".$segment['text']);
@@ -86,7 +99,12 @@ class VideoAnalysisController extends Controller
             if(isset($patch['transcript'])&&mb_strlen($patch['transcript'])>AiAssessmentSettings::limits()['sourceCharacters'])throw new AiGenerationException('Transcript exceeds the configured source-text budget.',422,'video_source_limit');
             $current=$this->service->media($resource->fresh());
             if($current['fingerprint']!==$media['fingerprint'])throw new AiGenerationException('Video changed during processing. Start a new analysis for the current file.',409,'video_changed');
-            $this->query($resource,$media)->where('lease',$lease)->update($patch+['status'=>($patch['stage']??'')==='complete'?'complete':'ready','lease'=>null,'lease_until'=>null,'message'=>null,'updated_at'=>now()]);
+            $saved=$this->query($resource,$media)->where('lease',$lease)->update($patch+['status'=>($patch['stage']??'')==='complete'?'complete':'ready','lease'=>null,'lease_until'=>null,'message'=>null,'updated_at'=>now()]);
+            // Cleanup only the remote Gemini copy belonging to this job, after
+            // the final analysis has been saved. Local training files are untouched.
+            if($saved&&$row->stage==='gemini_analyze'&&($patch['stage']??null)==='complete'){
+                app(GeminiVideoAnalysisService::class)->cleanup($row);
+            }
             return response()->json(['job'=>$this->result($this->query($resource,$media)->first())]);
         }catch(\Throwable $e){
             if (app()->runningUnitTests() && !($e instanceof AiGenerationException)) throw $e;
