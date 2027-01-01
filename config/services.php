@@ -22,7 +22,7 @@ return [
         'model' => env('AI_TRANSCRIPTION_MODEL'),
         'visual' => (bool) env('AI_VIDEO_VISUAL_ANALYSIS', false),
         'native_upload_timeout' => (int) env('AI_VIDEO_NATIVE_UPLOAD_TIMEOUT', 170),
-        'native_clip_seconds' => (int) env('AI_VIDEO_NATIVE_CLIP_SECONDS', 180),
+        'native_clip_seconds' => (int) env('AI_VIDEO_NATIVE_CLIP_SECONDS', 120),
         'max_minutes' => (int) env('AI_VIDEO_MAX_MINUTES', 120),
         'max_calls' => (int) env('AI_VIDEO_MAX_CALLS', 80),
         'daily_calls' => (int) env('AI_VIDEO_DAILY_CALLS_PER_ADMIN', 80),
