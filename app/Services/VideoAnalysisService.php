@@ -15,6 +15,17 @@ class VideoAnalysisService
     public const SEGMENT=120;
     public function ready(): bool { return Schema::hasTable(self::TABLE); }
 
+    public function usesNativeGemini(): bool
+    {
+        $mode=(string)config('services.video_analysis.provider','auto');
+        return $mode==='gemini'||($mode==='auto'&&parse_url((string)config('services.openai.url'),PHP_URL_HOST)==='generativelanguage.googleapis.com');
+    }
+
+    public function nativeEvidence(string $transcript,string $visual): string
+    {
+        return trim($transcript.($visual!==''?"\n\n[AI-observed visual evidence; verify against the original video]\n".$visual:''));
+    }
+
     public function media(TrainingResource $resource): array
     {
         $path=(string)$resource->file_path; $disk=(string)($resource->storage_disk?:'public');
@@ -27,15 +38,22 @@ class VideoAnalysisService
             throw new AiGenerationException('The selected video file is unavailable.',422,'video_source');
         $size=filesize($local);
         if($size===false||$size<1||$size>1073741824) throw new AiGenerationException('Video analysis supports uploaded videos up to 1 GiB.',422,'video_size');
-        return ['path'=>$local,'fingerprint'=>hash('sha256',json_encode([$disk,$path,$size,filemtime($local)],JSON_THROW_ON_ERROR))];
+        $original=hash('sha256',json_encode([$disk,$path,$size,filemtime($local)],JSON_THROW_ON_ERROR));
+        // A new native job never overwrites an older local-analysis job.
+        $native=hash('sha256',$original.':gemini-native-v1');
+        return ['path'=>$local,'fingerprint'=>$this->usesNativeGemini()?$native:$original,'legacy_fingerprint'=>$original,'native_fingerprint'=>$native];
     }
 
     public function cached(TrainingResource $resource): ?array
     {
         if(!$this->ready()) return null;
         try {$media=$this->media($resource);}catch(AiGenerationException){return null;}
-        $row=DB::table(self::TABLE)->where('resource_id',$resource->id)->where('fingerprint',$media['fingerprint'])->where('status','complete')->first();
-        return $row?['transcript'=>$row->transcript,'analysis'=>json_decode($row->analysis??'{}',true)]:null;
+        $query=DB::table(self::TABLE)->where('resource_id',$resource->id)->where('status','complete');
+        $row=(clone $query)->where('fingerprint',$media['fingerprint'])->first()
+            ??(clone $query)->whereIn('fingerprint',[$media['legacy_fingerprint'],$media['native_fingerprint']])->orderByDesc('id')->first();
+        if(!$row)return null;
+        $text=$row->method==='gemini_native_video'?$this->nativeEvidence((string)$row->transcript,(string)$row->visual_notes):(string)$row->transcript;
+        return ['transcript'=>$text,'analysis'=>json_decode($row->analysis??'{}',true)];
     }
 
     private function execute(string $tool,array $args,int $timeout=35): string
