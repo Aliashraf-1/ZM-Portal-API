@@ -64,6 +64,26 @@ class AiAssessmentEngineRegressionTest extends TestCase
                 'usage'=>['prompt_tokens'=>100,'completion_tokens'=>50]]);
         }]);
     }
+    public function test_advanced_engine_accepts_saved_video_evidence_without_manual_transcript(): void
+    {
+        $path='training/'.$this->module->id.'/lesson.mp4';
+        Storage::disk('public')->put($path,'original video fixture');
+        $video=$this->module->allResources()->create(['type'=>'video','source'=>'upload','title'=>'Uploaded training video','file_path'=>$path,'mime_type'=>'video/mp4']);
+        $media=app(\App\Services\VideoAnalysisService::class)->media($video);
+        \Illuminate\Support\Facades\DB::table('training_video_analyses')->insert([
+            'resource_id'=>$video->id,'fingerprint'=>$media['native_fingerprint'],'status'=>'complete','stage'=>'complete','method'=>'gemini_native_video',
+            'transcript'=>'[00:00:00] Verify ownership before making a payment. Record site visits and retain transaction evidence.',
+            'analysis'=>json_encode(['topic'=>'Ownership verification']),'created_at'=>now(),'updated_at'=>now()
+        ]);
+        $this->fakeProvider();
+        $id=$this->start(['source_resource_ids'=>[$video->id],'custom_material'=>null,'count'=>1,'distribution'=>['multiple_choice'=>1]]);
+        $saved=TrainingAiGenerationJob::findOrFail($id);
+        $this->assertStringContainsString('Verify ownership',$saved->sources[0]['text']);
+        $this->assertSame('Ownership verification',$saved->sources[0]['analysis']['topic']);
+        $this->postJson('/api/admin/ai-jobs/'.$id.'/step')->assertOk()->assertJsonPath('job.status','complete');
+        Http::assertSentCount(1);
+    }
+
     public function test_large_mixed_draft_preserves_existing_data_and_publishes_only_when_complete(): void
     {
         $existing=$this->module->trainingTests()->create(['title'=>'Existing published test','placement_type'=>'module','is_published'=>true]);

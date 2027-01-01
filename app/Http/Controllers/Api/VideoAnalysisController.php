@@ -8,6 +8,7 @@ use App\Services\AiAssessmentProvider;
 use App\Services\AiAssessmentSettings;
 use App\Services\VideoAnalysisService;
 use App\Services\GeminiVideoAnalysisService;
+use App\Services\TrainingGenerationSource;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\RateLimiter;
@@ -36,12 +37,23 @@ class VideoAnalysisController extends Controller
     {
         return response()->json(['message'=>$e->getMessage(),'code'=>$e->errorCode],$e->status);
     }
-    public function show(int $resourceId)
+    public function show(int $resourceId, TrainingGenerationSource $reader)
     {
-        $resource=$this->resource($resourceId);
-        try{$media=$this->service->media($resource);}catch(AiGenerationException $e){return $this->failure($e);}
+        $resource=TrainingResource::where('type','video')->findOrFail($resourceId);
+        $saved=$reader->savedVideoSource($resource);
+        $readiness=['source_ready'=>$saved!==null,'source_kind'=>$saved['kind']??null];
+        // An attached, valid transcript can be used even for older resources
+        // without local media or on an installation awaiting the analysis table.
+        if (!$this->service->ready()) {
+            abort_unless($saved,503,'Video analysis storage is not prepared. Apply the existing additive video-analysis migration after a verified backup.');
+            return response()->json(['job'=>null]+$readiness)->header('Cache-Control','private, no-store');
+        }
+        try{$media=$this->service->media($resource);}catch(AiGenerationException $e){
+            if(!$saved)return $this->failure($e);
+            return response()->json(['job'=>null]+$readiness)->header('Cache-Control','private, no-store');
+        }
         $row=$this->query($resource,$media)->first();
-        return response()->json(['job'=>$row?$this->result($row):null])->header('Cache-Control','private, no-store');
+        return response()->json(['job'=>$row?$this->result($row):null]+$readiness)->header('Cache-Control','private, no-store');
     }
     public function start(Request $request,int $resourceId)
     {
