@@ -729,7 +729,7 @@ class AdminTrainingModuleController extends Controller
         }
 
         $sourceIds = array_map('intval', $data['source_resource_ids']);
-        $sources = $sourceReader->collect($module, $sourceIds, $data['video_transcripts'] ?? []);
+        $sources = $sourceReader->collect($module, $sourceIds, $data['video_transcripts'] ?? [], null, true);
         try {
             $questions = $generator->generate($sources, (int) ($data['count'] ?? 5), $data['question_type'] ?? 'multiple_choice');
         } catch (AiGenerationException $exception) {

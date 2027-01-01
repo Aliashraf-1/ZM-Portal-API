@@ -57,19 +57,23 @@ class TrainingGenerationSource
                 // even when an earlier transcript is already attached to the video.
                 $text = $transcripts[$resourceId] ?? '';
                 if ($text === '' && $useSavedTranscripts) {
-                    $analysis = app(VideoAnalysisService::class)->cached($resource);
-                    $text = $analysis ? $analysis['transcript'] : $this->captionText((string) $resource->transcript_text);
+                    $saved = $this->savedVideoSource($resource);
+                    $analysis = $saved['analysis'] ?? null;
+                    $text = $saved['text'] ?? '';
                 }
                 if ($text === '') {
+                    if ($useSavedTranscripts && $resource->file_path) {
+                        if (!app(VideoAnalysisService::class)->ready()) {
+                            $this->invalid('video_transcripts', 'Video analysis storage is not prepared on this server. Apply the existing video-analysis migration after verifying a backup.');
+                        }
+                        $this->invalid('video_transcripts', 'Video analysis for “'.$resource->title.'” is not ready. Generate again using the updated assessment interface to analyze the uploaded video automatically, or resume its saved analysis. No manual transcript is required for supported uploaded videos.');
+                    }
                     $this->invalid('video_transcripts', 'Add the actual transcript or captions for “'.$resource->title.'”. A video URL or title does not contain the lesson content.');
                 }
             }
 
             $text = $this->normalizeText($text);
-            // Exclude URLs when deciding whether there is useful lesson text.
-            $readableText = preg_replace('~https?://\S+~iu', '', $text) ?? '';
-            preg_match_all('/[\p{L}\p{N}]+/u', $readableText, $words);
-            if (mb_strlen($readableText) < 60 || count($words[0] ?? []) < 8) {
+            if (! $this->hasReadableLessonText($text)) {
                 $this->invalid('source_resource_ids', '“'.$resource->title.'” does not contain enough readable lesson text. For a scanned PDF, upload a searchable PDF after OCR; for a video, provide its transcript.');
             }
 
@@ -87,6 +91,33 @@ class TrainingGenerationSource
         }
 
         return $sources;
+    }
+
+    /**
+     * Use precisely the same source-readiness rule for both the generation
+     * endpoint and the video-analysis status endpoint. An incomplete analysis,
+     * URL, title, or empty caption is never treated as completed lesson evidence.
+     */
+    public function savedVideoSource(TrainingResource $resource): ?array
+    {
+        if ($resource->type !== 'video') return null;
+        $cached = app(VideoAnalysisService::class)->cached($resource);
+        if ($cached && $this->hasReadableLessonText((string) $cached['transcript'])) {
+            return ['text' => (string) $cached['transcript'], 'analysis' => $cached, 'kind' => 'analysis'];
+        }
+        $text = $this->captionText((string) $resource->transcript_text);
+        if ($this->hasReadableLessonText($text)) return ['text' => $text, 'kind' => 'transcript'];
+        return null;
+    }
+
+    private function hasReadableLessonText(string $text): bool
+    {
+        if (!mb_check_encoding($text, 'UTF-8')) return false;
+        // Do not mistake URLs, provenance labels, or timestamps for evidence.
+        $readable = preg_replace('~https?://\S+|\[\d{1,3}:\d{2}(?::\d{2})?\]|\[AI-observed visual evidence; verify against the original video\]~iu', '', $text) ?? '';
+        $readable = trim(preg_replace('/\s+/u', ' ', $readable) ?? '');
+        preg_match_all('/[\p{L}\p{N}]+/u', $readable, $words);
+        return mb_strlen($readable) >= 60 && count($words[0] ?? []) >= 8;
     }
 
     private function pdfText(TrainingResource $resource, bool $allowOcr = false): string

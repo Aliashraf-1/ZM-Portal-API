@@ -291,6 +291,28 @@ class SourceGenerationRegressionTest extends TestCase
         $this->assertSame(0, $moduleTest->questions()->count());
     }
 
+    public function test_uploaded_video_reuses_completed_native_analysis_in_legacy_generation(): void
+    {
+        $path='training/'.$this->module->id.'/lesson.mp4';
+        Storage::disk('public')->put($path,'original video fixture');
+        $video=$this->module->allResources()->create(['type'=>'video','source'=>'upload','title'=>'Uploaded lesson','file_path'=>$path,'mime_type'=>'video/mp4']);
+        $media=app(\App\Services\VideoAnalysisService::class)->media($video);
+        $endpoint='/api/admin/training-resources/'.$video->id.'/video-analysis';
+        $this->getJson($endpoint)->assertOk()->assertJsonPath('source_ready',false);
+        $this->postJson($this->endpoint(),$this->payload($video))->assertUnprocessable()->assertJsonValidationErrors('video_transcripts');
+        Http::assertNothingSent();
+        \Illuminate\Support\Facades\DB::table('training_video_analyses')->insert([
+            'resource_id'=>$video->id,'fingerprint'=>$media['native_fingerprint'],'status'=>'complete','stage'=>'complete','method'=>'gemini_native_video',
+            'transcript'=>'[00:00:00] A buyer must verify land ownership before making a payment. Every site visit should be recorded.',
+            'analysis'=>json_encode(['topic'=>'Ownership verification']),'created_at'=>now(),'updated_at'=>now()
+        ]);
+        $this->getJson($endpoint)->assertOk()->assertJsonPath('source_ready',true)->assertJsonPath('source_kind','analysis');
+        $this->fakeQuestions($video);
+        $this->postJson($this->endpoint(),$this->payload($video))->assertCreated()->assertJsonCount(1,'test.questions');
+        Http::assertSentCount(1);
+        $this->assertSame('original video fixture',Storage::disk('public')->get($path));
+    }
+
     private function endpoint(): string
     {
         return '/api/admin/training-modules/'.$this->module->id.'/test/generate';
