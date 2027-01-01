@@ -71,7 +71,8 @@ class GeminiNativeVideoRegressionTest extends TestCase
             $this->fail('Unexpected Gemini request');
         });
         $this->postJson($url,[])->assertUnprocessable();
-        $id=$this->postJson($url,['consent'=>true])->assertOk()->assertJsonPath('job.stage','gemini_upload')->json('job.id');
+        $this->postJson($url,['consent'=>true])->assertUnprocessable()->assertJsonValidationErrors('native_video_consent');
+        $id=$this->postJson($url,['consent'=>true,'native_video_consent'=>true])->assertOk()->assertJsonPath('job.stage','gemini_upload')->json('job.id');
         $this->postJson($url.'/step')->assertOk()->assertJsonPath('job.stage','gemini_wait')->assertJsonPath('job.analysis',null);
         $this->postJson($url.'/step')->assertOk()->assertJsonPath('job.stage','gemini_wait');
         Http::assertSentCount(2);
@@ -95,7 +96,7 @@ class GeminiNativeVideoRegressionTest extends TestCase
         [,,$url]=$this->fixture();
         Http::preventStrayRequests();
         Http::fake([self::BASE.'/upload/v1beta/files'=>Http::response('',200,['X-Goog-Upload-URL'=>'https://example.invalid/upload/private'])]);
-        $this->postJson($url,['consent'=>true])->assertOk();
+        $this->postJson($url,['consent'=>true,'native_video_consent'=>true])->assertOk();
         $this->postJson($url.'/step')->assertStatus(502)->assertJsonPath('job.status','paused');
         Http::assertSentCount(1);
     }
@@ -104,7 +105,7 @@ class GeminiNativeVideoRegressionTest extends TestCase
     {
         [,,$url]=$this->fixture();
         Http::preventStrayRequests();Http::fake();
-        $id=$this->postJson($url,['consent'=>true])->assertOk()->json('job.id');
+        $id=$this->postJson($url,['consent'=>true,'native_video_consent'=>true])->assertOk()->json('job.id');
         DB::table('training_video_analyses')->where('id',$id)->update([
             'stage'=>'gemini_extract','offset_seconds'=>120,'duration_seconds'=>240,'transcript'=>'Previously saved lesson evidence.',
             'analysis'=>json_encode(['name'=>'files/lesson-123','uri'=>self::BASE.'/v1beta/files/lesson-123','mime'=>'video/mp4','expires'=>time()-1])

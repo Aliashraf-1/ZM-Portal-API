@@ -45,7 +45,7 @@ class VideoAnalysisController extends Controller
     }
     public function start(Request $request,int $resourceId)
     {
-        $request->validate(['consent'=>'accepted']);
+        $request->validate(['consent'=>'accepted']+($this->service->usesNativeGemini()?['native_video_consent'=>['accepted']]:[]),['native_video_consent.accepted'=>'Approve sending the complete selected video to Gemini using the updated analysis interface.']);
         $resource=$this->resource($resourceId);
         try{$media=$this->service->media($resource);}catch(AiGenerationException $e){return $this->failure($e);}
         $native=$this->service->usesNativeGemini();
